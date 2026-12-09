@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "AcFun scroller",
+    "description": "Runs one AcFun pass a day: reads the channel rankings and keyword search, checks descriptions, tags and comments, and writes a short daily report of what is worth your time, mentioning you for the best one. Read-only features need no login; automatic commenting is off by default. AcFun exposes no public subtitle endpoint, so the plugin reads titles, descriptions, tags, comments and engagement counts rather than pretending to know the video content. Configure it under Settings → AcFun scroller."
+  }
+}
