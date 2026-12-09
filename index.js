@@ -1,0 +1,1036 @@
+/**
+ * dsh-acfun-scroll —— 刷A站（AcFun）宿主半端
+ * ============================================================================
+ * 一句话：**每天替你在 A站 刷一轮，挑出值得的写成日报，特别值得的 @ 你。**
+ *
+ * 三块：
+ *   1. **工具**：acfun_rank / acfun_search / acfun_video / acfun_comments / acfun_user
+ *      / acfun_pick / acfun_duty_report / acfun_duty_seen / acfun_run / acfun_status / acfun_config
+ *   2. **定时器**：在设置里开的窗口里，到点自己起一轮
+ *   3. **设置页**：`/api/acfun-duty/*` 路由 + 设置里的「刷A站」那一栏（client.js）
+ *
+ * 一轮怎么跑：起一个 `dsh --profile <p> <提示词>`，把 prompts/duty.md（章程）
+ * 和**宿主已经筛过、打过分的候选清单**一起交给它 —— 模型只做判断，不重复抓站。
+ *
+ * ⚠️ 工具定义**直接注册原始 JSON Schema**，不用 `@deepseek-ai/dsh-tools` 的 defineTool：
+ *    那个包在桌面版 profile 里是 optional peer（autoInstallPeers: false）⇒ 可能根本不在，
+ *    裸 import 会让整条插件不激活。register() 收的就是原始 JSON Schema，不需要它。
+ * ============================================================================
+ */
+import { spawn } from 'node:child_process'
+import {
+  existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, appendFileSync,
+  openSync, closeSync,
+} from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+
+import {
+  createClient, rank, search, videoInfo, comments, userInfo, enrich,
+  CHANNELS, RANK_PERIODS, SEARCH_SORTS,
+} from './lib/acfun.mjs'
+import { pick, outline, DEFAULT_KEYWORDS } from './lib/pick.mjs'
+import { createQrLogin, looksLoggedIn } from './lib/acfunqr.mjs'
+import {
+  DEFAULTS, WINDOWS, files, homeDir, readConfig, writeConfig, log, tailLog,
+  dayKey, inWindow, readSeen, markSeen, seenToday, countPickedToday,
+  readReport, writeReport, reportPath, listReports, readState, bumpState,
+} from './lib/store.mjs'
+
+export const name = 'acfun-scroll'
+/** webServer 给设置页用；tools 注册工具。别的服务一个都不列，缺了也不该让插件装不上。 */
+export const inject = ['webServer', 'tools']
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const PKG = (() => {
+  try { return JSON.parse(readFileSync(join(HERE, 'package.json'), 'utf8')) } catch { return {} }
+})()
+
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0)
+const cfg = () => readConfig()
+
+/** 客户端按 cookie 建；cookie 变了要换一个（不然发评论会一直 401） */
+let clientCache = { cookie: null, client: null }
+function acfun() {
+  const cookie = String(cfg().cookie || '').trim()
+  if (clientCache.client && clientCache.cookie === cookie) return clientCache.client
+  clientCache = { cookie, client: createClient({ cookie, minGapMs: 1200 }) }
+  return clientCache.client
+}
+const resetClient = () => { clientCache = { cookie: null, client: null } }
+
+/** 值班轮跑在 headless profile，只有这两条 DeepSeek 路由 —— 别的都不要列进去诱导用户 */
+const USABLE_PROVIDERS = ['deepseek-account', 'deepseek-official']
+
+/** 「用哪个模型跑」下拉的数据：从宿主 llm 服务问，5 分钟缓存，按 provider 兜住异常 */
+let modelCatalogCache = { at: 0, data: null }
+async function listModelCatalog() {
+  const t = Date.now()
+  if (modelCatalogCache.data && t - modelCatalogCache.at < 5 * 60_000) return modelCatalogCache.data
+  let providers = []
+  try {
+    const llm = ctxRef?.get?.('llm')
+    const routes = (llm?.listProviders?.() || [])
+      .map((p) => ({ id: String(p?.id || ''), name: String(p?.name || p?.id || '') }))
+      .filter((p) => p.id && USABLE_PROVIDERS.includes(p.id))
+    const ask = async (route) => {
+      let models = []
+      try {
+        models = await Promise.race([
+          Promise.resolve(llm.listModels(route.id)),
+          new Promise((resolve) => { const timer = setTimeout(() => resolve([]), 4000); timer.unref?.() }),
+        ])
+      } catch { models = [] }
+      if (!Array.isArray(models) || !models.length) return null
+      return {
+        id: route.id,
+        name: route.name,
+        models: models.map((m) => ({ id: String(m?.id ?? ''), name: String(m?.name || m?.id || '') }))
+          .filter((m) => m.id),
+      }
+    }
+    providers = (await Promise.all(routes.map(ask))).filter(Boolean)
+  } catch { /* 拿不到 llm 服务 ⇒ 只留「跟随当前会话」 */ }
+  const data = { providers }
+  modelCatalogCache = { at: t, data }
+  return data
+}
+
+/** apply 里把它指向当前 ctx（listModelCatalog 在 apply 外定义，需要它） */
+let ctxRef = null
+
+/* ─────────────────────────── 扫码登录 ─────────────────────────── */
+
+/**
+ * A站 的扫码登录是**三步握手**（读 A站 登录页 JS 反推，2026-12-08）：
+ *   start → scanResult（长轮询，没人扫就挂满 120 秒）→ acceptResult（cookie 在这步下发）
+ * 细节见 lib/acfunqr.mjs。
+ *
+ * 安全：cookie 只活在内存里，**人点了「确认」才写进 config.json**。
+ */
+const qr = createQrLogin({ log: (m) => log(m) })
+
+/** 把扫码拿到的 cookie 存进设置（只存 cookie，不动别的） */
+function saveCookie(cookie, account) {
+  const next = { ...cfg(), cookie: String(cookie || '') }
+  const saved = writeConfig(next)
+  resetClient()
+  log(`A站 登录凭证已保存${account?.name ? `（${account.name}）` : ''}`)
+  return saved
+}
+
+/* ─────────────────────────── 一轮的原料：候选清单 ─────────────────────────── */
+
+async function gather(c) {
+  const client = acfun()
+  const notes = []
+  const all = []
+
+  const wantRank = c.source === 'rank' || c.source === 'both'
+  const wantSearch = c.source === 'search' || c.source === 'both'
+
+  if (wantRank) {
+    try {
+      const r = await rank(client, { channelId: num(c.channelId), period: c.rankPeriod })
+      all.push(...r.list)
+      notes.push(`榜单「${CHANNELS[num(c.channelId)] || c.channelId}」${RANK_PERIODS[r.period] || r.period}：${r.list.length} 条（这个榜单每频道固定 10 条）`)
+    } catch (e) {
+      notes.push(`榜单没取到：${e?.message ?? e}`)
+      log('榜单失败：' + String(e?.message ?? e))
+    }
+  }
+
+  if (wantSearch) {
+    const keywords = (c.keywords?.length ? c.keywords : DEFAULT_KEYWORDS).slice(0, 6)
+    const pages = Math.max(1, Math.min(num(c.searchPages) || 1, 3))
+    let ok = 0
+    for (const kw of keywords) {
+      for (let p = 1; p <= pages; p += 1) {
+        try {
+          const r = await search(client, { keyword: kw, sortType: num(c.searchSort) || 5, page: p, pageSize: 30 })
+          all.push(...r.list)
+          ok += 1
+        } catch (e) {
+          notes.push(`搜「${kw}」第 ${p} 页没取到：${e?.message ?? e}`)
+          log(`搜索失败（${kw} p${p}）：` + String(e?.message ?? e))
+        }
+      }
+    }
+    notes.push(`关键词搜索：${keywords.join(' / ')}（每词 ${pages} 页，排序 ${SEARCH_SORTS[num(c.searchSort)] || c.searchSort}；成功 ${ok} 次）`)
+  }
+
+  // ⭐ 搜索接口不给赞/蕉 ⇒ 先按现有数据粗排，再给靠前的几条补真实互动数，最后重排。
+  //    不这么做的话，搜索结果永远打不过榜单结果（实测：前 7 名全是榜单来的）。
+  const first = pick(all, c)
+  let enrichInfo = { enriched: 0, failed: 0 }
+  const need = first.picked.filter((v) => v.hasEngagement === false)
+  if (need.length) {
+    const limit = Math.max(0, Math.min(num(c.enrichPerRound) ?? 12, 20))
+    const wantAcs = new Set(need.slice(0, limit).map((v) => v.ac))
+    // 🔴 关键：要补的是 `all` 里**那些对象本身**，不是 pick() 造出来的副本 ——
+    //    pick() 用 {...v} 复制，改副本的话重排时数据会丢（2026-12-08 实测踩过）。
+    const targets = []
+    const seenAc = new Set()
+    for (const v of all) {
+      if (!wantAcs.has(v.ac) || v.hasEngagement !== false || seenAc.has(v.ac)) continue
+      seenAc.add(v.ac)
+      targets.push(v)
+    }
+    enrichInfo = await enrich(client, targets, { limit, onNote: (n) => notes.push(n) })
+    // 同一个 ac 在 `all` 里可能出现两次（榜单 + 搜索）—— 补到的数要抄给所有同名对象
+    if (enrichInfo.enriched) {
+      const done = new Map(targets.filter((v) => v.hasEngagement !== false).map((v) => [v.ac, v]))
+      for (const v of all) {
+        const src = done.get(v.ac)
+        if (!src || src === v) continue
+        v.like = src.like
+        v.banana = src.banana
+        v.danmaku = src.danmaku || v.danmaku
+        v.stow = src.stow || v.stow
+        v.hasEngagement = true
+        if (!v.tags?.length && src.tags?.length) v.tags = src.tags
+      }
+    }
+  }
+  // 补完数据要重新打分（互动率这一项的分量变了）
+  const { picked, dropped } = enrichInfo.enriched ? pick(all, c) : first
+  return { candidates: picked, dropped, notes, stats: client.stats(), gathered: all.length, enrichInfo }
+}
+
+/* ─────────────────────────── 给模型看的这一轮提示词 ─────────────────────────── */
+
+function charterText() {
+  try { return readFileSync(join(HERE, 'prompts', 'duty.md'), 'utf8') } catch { return '' }
+}
+
+function promptFor(c, g) {
+  const f = files()
+  const want = Math.max(1, Math.min(num(c.pickPerRound) || 3, 10))
+  return [
+    charterText(),
+    '',
+    '---',
+    '',
+    '## 这一轮的具体参数（宿主填的，别改）',
+    `- 今天：${dayKey()}`,
+    `- 最多挑：${want} 条`,
+    `- 日报：${reportPath()}（用 acfun_duty_report 追加，不要自己写文件）`,
+    `- 判重表：${f.seen}（用 acfun_duty_seen 记，不要自己写）`,
+    c.ownerName ? `- 使用者在这边叫：${c.ownerName}` : '',
+    c.personaPrompt ? `\n## 使用者要你怎么说话\n${String(c.personaPrompt).slice(0, 4000)}` : '',
+    '',
+    `## 候选清单（宿主已按设置筛过、打过分；${g.candidates.length} 条进榜）`,
+    '',
+    g.candidates.length
+      ? outline(g.candidates, 20)
+      : '（这一轮没抓到候选 —— 如实写「今天没抓到东西」，并照实转述下面的取数说明）',
+    '',
+    '### 取数说明（宿主写的，照实转述进日报）',
+    ...g.notes.map((n) => '- ' + n),
+    g.dropped.length ? `- 被筛掉 ${g.dropped.length} 条（排除词 / 今天看过 / 无标题）` : '',
+    g.stats.calls ? `- 这一轮一共请求 A站 ${g.stats.calls} 次` : '',
+    '',
+    '## 现在开始',
+    '从上面的候选里挑，真的去看一眼（acfun_video / acfun_comments），然后写日报。',
+    '看完的记进判重表。挑不出来就如实说今天没什么值得看的。',
+  ].filter((x) => x !== '').join('\n')
+}
+
+/* ─────────────────────────── 起一轮（headless 会话） ─────────────────────────── */
+
+/**
+ * 找 dsh 的 bin.js。
+ *
+ * 🔴 桌面版实测（2026-12-07，Electron 24.21 + app.asar）：
+ *    `process.resourcesPath` 下面**只有 app.asar 这个文件**（不是目录），
+ *    dsh 本体在 `app.asar/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js` ——
+ *    Electron 的 fs 能穿 asar 读，但 `readdirSync(resources)` 只能看到 asar 本身。
+ *    ⇒ 老写法「在 resources 里递归找 dsh 目录」永远找不到。
+ *    现在：① 先按已知的 asar 布局直接探（最可靠，零成本）
+ *          ② 再走 createRequire / 全局 npm / PATH
+ *          ③ 最后才做有界递归（真·source checkout 时有用）
+ */
+function findDshCli() {
+  const explicit = String(cfg().dshBin || '').trim()
+  if (explicit && existsSync(explicit)) return explicit
+
+  // ① 桌面版（Electron + asar）的已知布局
+  const roots = []
+  if (process.resourcesPath) roots.push(process.resourcesPath)
+  try { roots.push(join(dirname(process.execPath), 'resources')) } catch { /* 没有 */ }
+  for (const root of [...new Set(roots)].filter(Boolean)) {
+    for (const rel of [
+      join('app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+      join('app.asar.unpacked', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+      join('app', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+      join('app.asar', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    ]) {
+      const p = join(root, rel)
+      if (existsSync(p)) return p
+    }
+  }
+
+  // ② 让 Node 的解析器替我们找（npm 安装 / source checkout 都可能命中）
+  try {
+    const req = createRequire(import.meta.url)
+    for (const spec of ['@deepseek-ai/dsh/lib/bin.js', '@deepseek-ai/dsh']) {
+      try { const p = req.resolve(spec); if (p && existsSync(p)) return p } catch { /* 下一个 */ }
+    }
+  } catch { /* 解析器不可用 */ }
+
+  // ③ npm 全局 / POSIX 常见位置
+  const guesses = [
+    join(process.env.APPDATA || '', 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    join(process.env.ProgramFiles || '', 'nodejs', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+    '/usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+  ].filter(Boolean)
+  for (const p of guesses) if (existsSync(p)) return p
+
+  // ④ 最后才是有界递归（真·source checkout：<root>/apps/cli 之类）
+  const tried = new Set()
+  for (const root of [...new Set(roots)].filter(Boolean)) {
+    if (tried.has(root) || !existsSync(root)) continue
+    tried.add(root)
+    const hit = scanForDsh(root, 0, { n: 0 })
+    if (hit) return hit
+  }
+  return ''
+}
+
+function scanForDsh(dir, depth, budget) {
+  if (depth > 7 || budget.n > 4000) return ''
+  let ents = []
+  try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return '' }
+  for (const d of ents) {
+    if (!d.isDirectory()) continue
+    if (++budget.n > 4000) return ''
+    const p = join(dir, d.name)
+    if (d.name === 'dsh') {
+      const bin = join(p, 'lib', 'bin.js')
+      if (existsSync(bin)) return bin
+    }
+    const hit = scanForDsh(p, depth + 1, budget)
+    if (hit) return hit
+  }
+  return ''
+}
+
+let dutyChild = null
+let dutyStartedAt = 0
+let dutyWatchdog = null
+let roundNotes = []
+
+const runLockFile = () => join(homeDir(), 'run-lock.json')
+
+function acquireRunLock(why) {
+  const f = runLockFile()
+  try {
+    if (existsSync(f)) {
+      let lock = null
+      try { lock = JSON.parse(readFileSync(f, 'utf8')) } catch { lock = null }
+      const age = Date.now() - num(lock?.ts)
+      const pid = num(lock?.pid)
+      let alive = false
+      if (pid > 0) { try { process.kill(pid, 0); alive = true } catch { alive = false } }
+      if (alive && age < 10 * 60_000) {
+        log(`这一轮没跑（${why}）：另一个宿主正在跑（pid=${pid}）`)
+        return false
+      }
+      if (age >= 10 * 60_000) log(`运行锁已过期（${Math.round(age / 60000)} 分钟前那个），照跑`)
+    }
+    writeFileSync(f, JSON.stringify({ pid: process.pid, ts: Date.now(), why }), 'utf8')
+    return true
+  } catch (e) {
+    log('运行锁读写失败（照跑）：' + String(e?.message ?? e))
+    return true
+  }
+}
+
+function releaseRunLock() {
+  try {
+    const f = runLockFile()
+    const lock = JSON.parse(readFileSync(f, 'utf8'))
+    if (num(lock?.pid) === process.pid) writeFileSync(f, '{"pid":0,"ts":0}', 'utf8')
+  } catch { /* 没有锁也无所谓 */ }
+}
+
+const killDuty = (why) => {
+  const c = dutyChild
+  if (!c) return false
+  log(`⚠️ 这一轮被中止（${why}）`)
+  try { c.kill('SIGTERM') } catch { /* 已经没了 */ }
+  const t = setTimeout(() => { try { c.kill('SIGKILL') } catch { /* 已经没了 */ } }, 5000)
+  t.unref?.()
+  return true
+}
+
+/**
+ * 给这一轮写一份 overlay，解决「headless 起不来」这一类问题。
+ *
+ * 🔴 2026-12-08 实测（本机 0.2.2-rc.5）：
+ *    `dsh --profile headless "<task>"` 直接死在
+ *    `MISSING_CREDENTIAL: llm-deepseek: no API key for provider route "deepseek-official"` ——
+ *    因为出厂的 headless 把 `agent-default-model.provider` 钉在 `deepseek-official`（要 API key），
+ *    而桌面版是用账号登录的（`deepseek-account`），没有 key。
+ *    ⇒ 跟 dsh-bili-scroll 踩的是同一个坑：**启动时用 --patch 叠一层**，
+ *      把 `credentials` / `authorization` / `deepseek-account` 打开，再把默认模型指到账号那条。
+ *
+ * 这一层只作用于「我们起的这一轮」，用户自己的 profile 一个字都不用改。
+ */
+function ensureOverlay(c) {
+  const file = join(homeDir(), 'headless-overlay.yml')
+  const yq = (v) => "'" + String(v).replace(/'/g, "''") + "'"
+  const yml = [
+    '# dsh-acfun-scroll 每轮生成的 overlay —— 用户 profile 不用改',
+    '',
+    '# 把 headless 默认关掉的服务打开（桌面版靠它们拿到账号凭据）',
+    '- id: credentials',
+    '  disabled: false',
+    '- id: authorization',
+    '  disabled: false',
+    '- id: deepseek-account',
+    '  disabled: false',
+    '',
+    '# 默认模型：设置里指定了就用指定的，没指定就用账号那条（不用 API key）',
+    '- id: agent-default-model',
+    '  config:',
+    `    provider: ${yq(String(c.modelProvider || 'deepseek-account').trim() || 'deepseek-account')}`,
+    `    model: ${yq(String(c.modelName || 'deepseek-flash').trim() || 'deepseek-flash')}`,
+    '',
+  ]
+  try {
+    writeFileSync(file, yml.join('\n'), 'utf8')
+    return file
+  } catch (e) {
+    log('写 overlay 失败：' + String(e?.message ?? e))
+    return null
+  }
+}
+
+async function runRound(why = 'window') {
+  const c = cfg()
+  if (dutyChild && dutyChild.exitCode === null && !dutyChild.killed) {
+    const msg = `上一轮还没跑完（pid=${dutyChild.pid}，已跑 ${Math.round((Date.now() - dutyStartedAt) / 1000)} 秒）`
+    log(`这一轮没跑（${why}）：` + msg)
+    return { started: false, busy: true, error: msg }
+  }
+  dutyChild = null
+
+  if (why === 'manual') {
+    const st = readState()
+    const last = num(st.lastManualAt)
+    const cd = Math.max(0, num(c.manualCooldownMin)) * 60_000
+    if (last && cd > 0 && Date.now() - last < cd) {
+      const wait = Math.ceil((cd - (Date.now() - last)) / 60_000)
+      log(`手动轮刚跑过 ⇒ 再等 ${wait} 分钟`)
+      return { started: false, error: `手动轮刚跑过，再等 ${wait} 分钟（防手滑狂点）` }
+    }
+  }
+
+  const cli = findDshCli()
+  if (!cli) {
+    const msg = '找不到 dsh 的 bin.js —— 没法起 headless 那一轮。'
+      + '可以在设置里填「dsh 路径」，或 npm 全局装一份 dsh。'
+    log(msg)
+    return { started: false, error: msg }
+  }
+  if (!acquireRunLock(why)) return { started: false, busy: true, error: '另一个宿主正在跑这一轮' }
+
+  roundNotes = []
+  let prompt
+  try {
+    const g = await gather(c)
+    roundNotes = [...g.notes]
+    prompt = promptFor(c, g)
+    log(`候选 ${g.candidates.length} 条（抓到 ${g.gathered}，筛掉 ${g.dropped.length}），请求 A站 ${g.stats.calls} 次`)
+  } catch (e) {
+    releaseRunLock()
+    const msg = '抓候选时出错：' + String(e?.message ?? e)
+    log(msg)
+    return { started: false, error: msg }
+  }
+
+  const profile = String(c.headlessProfile || 'headless').trim() || 'headless'
+  const cwd = homeDir()
+  const overlay = ensureOverlay(c)
+  const args = [cli, '--profile', profile]
+  if (overlay) args.push('--patch', overlay)
+  args.push(prompt)
+  log(`刷A站开跑（${why}）：${process.execPath} ${cli} --profile ${profile}`
+    + `${overlay ? ' --patch ' + overlay : ''} … cwd=${cwd}`)
+
+  /**
+   * 子进程的 stdout/stderr 直接接到日志文件的 fd 上，**不用 pipe**。
+   *
+   * 为什么（2026-12-07 实测）：`stdio: ['ignore','pipe','pipe']` 在某些受限环境里
+   * 直接 `spawn EPERM`（Windows 的命名管道被策略挡住）；而 `stdio: ['ignore', fd, fd]`
+   * 和 `stdio: 'ignore'` 都正常。我们要的本来也只是「把它说的话写进日志」——
+   * 交给内核去写，比在宿主里接 data 事件再 appendFileSync 更省、更不会丢，
+   * 也顺带绕开了那个限制。唯一代价：日志里的行不再带我们自己的时间戳前缀。
+   */
+  let logFd = null
+  try {
+    logFd = openSync(files().log, 'a')
+    appendFileSync(files().log, `\n===== 一轮开始 ${new Date().toLocaleString('zh-CN')}（${why}）=====\n`, 'utf8')
+  } catch { logFd = null }
+
+  const child = spawn(process.execPath, args, {
+    cwd,
+    windowsHide: true,
+    stdio: logFd === null ? 'ignore' : ['ignore', logFd, logFd],
+    // 桌面版（Electron）里 spawn 出去的 node 必须带这个，
+    // 否则它当成"再开一个 Electron 应用"、什么都不干就以 0 退出
+    env: { ...process.env, ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
+  })
+  if (logFd !== null) { try { closeSync(logFd) } catch { /* 子进程已经继承了 */ } }
+
+  child.on('error', (e) => log('子进程起不来：' + String(e?.code || e?.message || e)))
+
+  dutyChild = child
+  dutyStartedAt = Date.now()
+  const minutes = Math.max(1, Math.min(num(c.runTimeoutMinutes) || 20, 120))
+  dutyWatchdog = setTimeout(() => killDuty(`超过 ${minutes} 分钟没跑完`), minutes * 60_000)
+  dutyWatchdog.unref?.()
+
+  if (why === 'manual') bumpState({ lastManualAt: Date.now() })
+  bumpState({ lastRunAt: Date.now(), lastRunWhy: why, running: true })
+
+  child.on('exit', (code) => {
+    releaseRunLock()
+    if (dutyWatchdog) { clearTimeout(dutyWatchdog); dutyWatchdog = null }
+    if (dutyChild === child) dutyChild = null
+    log(`刷A站结束（${why}，code=${code}）`)
+    try {
+      if (!readReport(dayKey()).trim()) {
+        writeReport(
+          `# ${dayKey()} · A站日报\n\n### 这一轮没写报告\n\n`
+          + `- 原因：那一轮以 code=${code} 退出，且没有写任何内容。\n`
+          + `- 已经抓到的：${roundNotes.length ? roundNotes.join('；') : '（没有记录）'}\n`
+          + `- 详情看日志：${files().log}\n`,
+        )
+      }
+    } catch { /* 补不上也不能炸 */ }
+    bumpState({ running: false, lastExitCode: code })
+  })
+
+  return { started: true }
+}
+
+/* ─────────────────────────── 定时器 ─────────────────────────── */
+
+let tickTimer = null
+
+function startScheduler(ctx) {
+  const tick = () => {
+    try {
+      const c = cfg()
+      if (!c.peakValley) return
+      const limit = Math.max(0, num(c.perDay))
+      if (!limit) return
+      const st = readState()
+      const ranToday = num(st.autoDay === dayKey() ? st.autoCount : 0)
+      if (ranToday >= limit) return
+      const now = new Date()
+      const open = (c.noon && inWindow(now, WINDOWS.noon)) || (c.night && inWindow(now, WINDOWS.night))
+      if (!open) return
+      if (dutyChild) return
+      log(`到点了（${dayKey()} 第 ${ranToday + 1}/${limit} 次）`)
+      bumpState({ autoDay: dayKey(), autoCount: ranToday + 1 })
+      runRound('window').catch((e) => log('自动轮出错：' + String(e?.message ?? e)))
+    } catch (e) {
+      log('定时器出错（不影响下一次）：' + String(e?.message ?? e))
+    }
+  }
+  tickTimer = setInterval(tick, 60_000)
+  tickTimer.unref?.()
+  ctx.effect(() => () => {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
+  }, 'acfun-scroll: 定时器')
+}
+
+/* ─────────────────────────── 工具 ─────────────────────────── */
+
+const textOutput = {
+  schema: { type: 'object', properties: {}, additionalProperties: true },
+  render: (_args, value) => [{
+    type: 'text',
+    text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+  }],
+}
+
+/** 工具返回值必须是无损 JSON —— 函数 / 循环引用 / 类实例会被宿主拒收 */
+const safe = (v) => {
+  if (v === undefined || v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return v
+  try { return JSON.parse(JSON.stringify(v)) } catch { return String(v) }
+}
+
+export function apply(ctx) {
+  ctxRef = ctx
+  mkdirSync(homeDir(), { recursive: true })
+  log(`已挂载（版本 ${PKG.version || '?'}，家=${homeDir()}）`)
+
+  // 热重载时 apply 会再跑一遍；同名工具直接注册会抛 ⇒ 收好注销器
+  const disposers = []
+  ctx.effect(() => () => {
+    for (const d of disposers.splice(0)) {
+      try { d() } catch { /* 服务已经拆了 */ }
+    }
+  }, 'acfun-scroll: 注销工具')
+
+  const tool = (spec) => {
+    const registered = ctx.tools.register({ ...spec, output: spec.output || textOutput })
+    if (typeof registered === 'function') disposers.push(registered)
+    return registered
+  }
+
+  tool({
+    name: 'acfun_rank',
+    description: '看 A站 榜单。channelId 见设置页的分区（0 = 综合榜）；period 只支持 DAY / THREE_DAYS / WEEK。',
+    parameters: {
+      channelId: { type: 'number', description: '频道 id，默认 0（综合榜）' },
+      period: { type: 'string', description: 'DAY（默认）/ THREE_DAYS / WEEK' },
+    },
+    async execute(args) {
+      const r = await rank(acfun(), {
+        channelId: num(args.channelId),
+        period: String(args.period || 'DAY'),
+      })
+      return safe({
+        ok: true,
+        channel: CHANNELS[num(args.channelId)] || String(args.channelId),
+        period: RANK_PERIODS[r.period],
+        count: r.list.length,
+        note: r.note,
+        list: r.list.map((v) => ({
+          ac: v.ac, title: v.title, up: v.up, view: v.view, like: v.like,
+          banana: v.banana, comment: v.comment, danmaku: v.danmaku,
+          durationSec: v.durationSec, tags: v.tags, desc: v.desc.slice(0, 200), url: v.url,
+        })),
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_search',
+    description: '搜 A站 视频。sortType：1 综合 / 2 播放最多 / 3 弹幕最多 / 4 收藏最多 / 5 最新发布（默认）。',
+    parameters: {
+      keyword: { type: 'string', description: '关键词' },
+      sortType: { type: 'number', description: '1–5，默认 5（最新）' },
+      pageSize: { type: 'number', description: '返回几条，默认 20，最大 50' },
+    },
+    async execute(args) {
+      const kw = String(args.keyword || '').trim()
+      if (!kw) throw new Error('keyword 不能为空')
+      const r = await search(acfun(), {
+        keyword: kw,
+        sortType: Math.max(1, Math.min(num(args.sortType) || 5, 5)),
+        page: 1,
+        pageSize: Math.max(1, Math.min(num(args.pageSize) || 20, 50)),
+      })
+      return safe({
+        ok: true, keyword: r.keyword, total: r.total, count: r.list.length,
+        list: r.list.map((v) => ({
+          ac: v.ac, title: v.title, up: v.up, view: v.view, like: v.like,
+          banana: v.banana, comment: v.comment, danmaku: v.danmaku,
+          durationSec: v.durationSec, createdAt: v.createdAt, tags: v.tags,
+          desc: v.desc.slice(0, 200), url: v.url,
+        })),
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_video',
+    description: '看一个 A站 视频的详情（简介、分P、UP 签名、各项互动数）。参数是 ac 号（形如 49055252，不是分P的 videoId）。',
+    parameters: { ac: { type: 'number', description: 'ac 号（视频号）' } },
+    async execute(args) {
+      const v = await videoInfo(acfun(), num(args.ac))
+      return safe({ ok: true, ...v, desc: v.desc.slice(0, 2000) })
+    },
+  })
+
+  tool({
+    name: 'acfun_comments',
+    description: '看一个 A站 视频的评论（含点赞/回复数）。sortType=1 按时间（默认）、2 按热度。',
+    parameters: {
+      ac: { type: 'number', description: 'ac 号' },
+      pageSize: { type: 'number', description: '取几条，默认 20，最大 50' },
+      sortType: { type: 'number', description: '1 时间（默认）/ 2 热度' },
+    },
+    async execute(args) {
+      const r = await comments(acfun(), {
+        ac: num(args.ac),
+        pageSize: Math.max(1, Math.min(num(args.pageSize) || 30, 50)),
+        sortType: num(args.sortType) === 2 ? 2 : 1,
+      })
+      return safe({ ok: true, ...r })
+    },
+  })
+
+  tool({
+    name: 'acfun_user',
+    description: '看一个 A站 UP 主（昵称、签名、认证、投稿数、获赞、关注数）。'
+      + '⚠️ A站 这个接口里**没有粉丝数**，所以 fans 恒为 null —— 别拿它当 0 用。',
+    parameters: { userId: { type: 'number', description: '用户 id' } },
+    async execute(args) {
+      return safe({ ok: true, ...(await userInfo(acfun(), num(args.userId))) })
+    },
+  })
+
+  tool({
+    name: 'acfun_pick',
+    description: '按设置里的口径（互动率 / 时长 / 新鲜度 / 关注词 / 排除词 / 判重）抓一轮候选并打分排序。'
+      + '刷一轮时**先调它**，再从中挑；不要自己一条条搜。',
+    parameters: { limit: { type: 'number', description: '返回前几名，默认 15' } },
+    async execute(args) {
+      const g = await gather(cfg())
+      const limit = Math.max(1, Math.min(num(args.limit) || 15, 50))
+      return safe({
+        ok: true,
+        gathered: g.gathered,
+        candidates: g.candidates.length,
+        dropped: g.dropped.length,
+        notes: g.notes,
+        list: g.candidates.slice(0, limit),
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_duty_report',
+    description: '把今天日报的正文追加进去（宿主负责文件路径与格式）。传 markdown 片段即可；每条以 ### ac<号> 开头，宿主靠它数条数。',
+    parameters: {
+      markdown: { type: 'string', description: '要追加的 markdown' },
+      replace: { type: 'boolean', description: 'true = 覆盖今天那份（默认追加）' },
+    },
+    async execute(args) {
+      const text = String(args.markdown || '').trim()
+      if (!text) throw new Error('markdown 不能为空')
+      const day = dayKey()
+      const header = `# ${day} · A站日报\n\n`
+      const body = args.replace
+        ? header + text + '\n'
+        : (readReport(day) || header) + '\n' + text + '\n'
+      const p = writeReport(body, day)
+      return safe({ ok: true, path: p, picked: countPickedToday(), day })
+    },
+  })
+
+  tool({
+    name: 'acfun_duty_seen',
+    description: '把看过的 ac 号记进判重表（明天不会再挑它）。',
+    parameters: {
+      items: {
+        type: 'array',
+        description: '要记的条目 [{ ac, title }]',
+        items: {
+          type: 'object',
+          additionalProperties: true,
+          properties: { ac: { type: 'number' }, title: { type: 'string' } },
+        },
+      },
+    },
+    async execute(args) {
+      const list = Array.isArray(args.items) ? args.items : []
+      let n = 0
+      for (const it of list) {
+        const ac = num(it?.ac)
+        if (!ac) continue
+        markSeen(ac, String(it?.title || ''))
+        n += 1
+      }
+      return safe({ ok: true, marked: n, total: Object.keys(seenToday()).length })
+    },
+  })
+
+  tool({
+    name: 'acfun_run',
+    description: '**立刻跑一轮**（不等窗口）：起一个 headless 会话，把章程和候选清单交给它去刷、写日报。',
+    parameters: {},
+    async execute() {
+      const r = await runRound('manual')
+      return safe({ ok: r.started, ...r, report: reportPath() })
+    },
+  })
+
+  tool({
+    name: 'acfun_status',
+    description: '看它今天的状态：跑没跑、挑了几条、日报在哪、下次窗口什么时候开、登录了没有。',
+    parameters: {},
+    async execute() {
+      const c = cfg()
+      const st = readState()
+      const now = new Date()
+      return safe({
+        ok: true,
+        version: PKG.version || '',
+        home: homeDir(),
+        today: dayKey(),
+        pickedToday: countPickedToday(),
+        autoToday: num(st.autoDay === dayKey() ? st.autoCount : 0),
+        perDay: num(c.perDay),
+        running: Boolean(dutyChild),
+        lastRunAt: num(st.lastRunAt) || null,
+        lastExitCode: st.lastExitCode ?? null,
+        report: reportPath(),
+        reports: listReports(10),
+        windows: {
+          peakValley: Boolean(c.peakValley),
+          noon: { ...WINDOWS.noon, open: Boolean(c.noon) && inWindow(now, WINDOWS.noon) },
+          night: { ...WINDOWS.night, open: Boolean(c.night) && inWindow(now, WINDOWS.night) },
+        },
+        loggedIn: looksLoggedIn(c.cookie),
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_config',
+    description: '读 / 改「刷A站」的设置。不给 patch 就是读；给了就改（只认默认值里有的字段）。',
+    parameters: {
+      patch: { type: 'object', additionalProperties: true, description: '要改的字段' },
+    },
+    async execute(args) {
+      if (!args.patch || typeof args.patch !== 'object') {
+        return safe({ ok: true, config: cfg(), defaults: DEFAULTS, channels: CHANNELS })
+      }
+      const next = { ...cfg() }
+      const applied = {}
+      for (const [k, v] of Object.entries(args.patch)) {
+        if (!(k in DEFAULTS)) continue
+        next[k] = v
+        applied[k] = v
+      }
+      const saved = writeConfig(next)
+      resetClient()
+      log('设置已改：' + Object.keys(applied).join(', '))
+      return safe({ ok: true, applied, config: saved })
+    },
+  })
+
+  startScheduler(ctx)
+  log(`定时器已挂上（自动刷：${cfg().peakValley ? '开' : '关'}）`)
+
+  /* ─────────────────────────── 设置页的 HTTP 路由 ─────────────────────────── */
+
+  const json = (res, code, obj) => {
+    try {
+      res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify(obj))
+    } catch { /* 已经断了 */ }
+  }
+
+  const readBody = (req, limit = 256 * 1024) => new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (c) => {
+      size += c.length
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return }
+      chunks.push(c)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+
+  /** 只接受本机同源：DSH 的 Web 端口是回环地址，但浏览器里任何网页都能向它发请求 */
+  const trusted = (req) => {
+    const host = String(req.headers?.host || '').toLowerCase()
+    const h = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]
+    if (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1') return true
+    // 非回环：交给宿主的信任栅栏；拿不到就拒绝（安全组件必须 fail-closed）
+    try {
+      const conn = ctx.get?.('connection')
+      if (conn?.requestRejection) {
+        const rej = conn.requestRejection({ headers: req.headers })
+        return rej === undefined
+      }
+    } catch { /* 栅栏坏了 ⇒ 拒绝 */ }
+    return false
+  }
+
+  const handle = async (req, res, url) => {
+    const p = url.pathname.replace(/^\/api\/acfun-duty/, '') || '/'
+    const method = String(req.method || 'GET').toUpperCase()
+
+    if (p === '/status' && method === 'GET') {
+      const c = cfg()
+      const st = readState()
+      const now = new Date()
+      return json(res, 200, {
+        ok: true,
+        version: PKG.version || '',
+        home: homeDir(),
+        today: dayKey(),
+        pickedToday: countPickedToday(),
+        autoToday: num(st.autoDay === dayKey() ? st.autoCount : 0),
+        running: Boolean(dutyChild),
+        lastRunAt: num(st.lastRunAt) || null,
+        lastExitCode: st.lastExitCode ?? null,
+        report: reportPath(),
+        reports: listReports(14),
+        windows: {
+          peakValley: Boolean(c.peakValley),
+          noon: { ...WINDOWS.noon, open: Boolean(c.noon) && inWindow(now, WINDOWS.noon) },
+          night: { ...WINDOWS.night, open: Boolean(c.night) && inWindow(now, WINDOWS.night) },
+        },
+        loggedIn: looksLoggedIn(c.cookie),
+      })
+    }
+
+    if (p === '/models' && method === 'GET') {
+      return json(res, 200, { ok: true, ...(await listModelCatalog()) })
+    }
+
+    if (p === '/config' && method === 'GET') {
+      return json(res, 200, {
+        ok: true, config: cfg(), defaults: DEFAULTS,
+        channels: CHANNELS, sorts: SEARCH_SORTS, periods: RANK_PERIODS,
+      })
+    }
+
+    if (p === '/config' && method === 'POST') {
+      let body = {}
+      try { body = JSON.parse((await readBody(req)) || '{}') } catch {
+        return json(res, 400, { ok: false, error: '请求体不是 JSON' })
+      }
+      const next = { ...cfg() }
+      const applied = {}
+      for (const [k, v] of Object.entries(body || {})) {
+        if (!(k in DEFAULTS)) continue
+        next[k] = v
+        applied[k] = v
+      }
+      try {
+        const saved = writeConfig(next)
+        resetClient()
+        log('设置已改（设置页）：' + Object.keys(applied).join(', '))
+        return json(res, 200, { ok: true, applied, config: saved })
+      } catch (e) {
+        return json(res, 500, { ok: false, error: '写不进配置：' + String(e?.message ?? e) })
+      }
+    }
+
+    if (p === '/run' && method === 'POST') {
+      const r = await runRound('manual')
+      return json(res, 200, { ok: r.started, ...r })
+    }
+
+    if (p === '/stop' && method === 'POST') {
+      return json(res, 200, { ok: true, killed: killDuty('使用者点了「停掉这一轮」') })
+    }
+
+    if (p === '/report' && method === 'GET') {
+      const day = String(url.searchParams.get('day') || dayKey())
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(res, 400, { ok: false, error: 'day 格式应为 YYYY-MM-DD' })
+      return json(res, 200, { ok: true, day, path: reportPath(day), text: readReport(day) })
+    }
+
+    if (p === '/log' && method === 'GET') {
+      return json(res, 200, { ok: true, text: tailLog(120), path: files().log })
+    }
+
+    if (p === '/probe' && method === 'POST') {
+      // 连通性自检：只打一条只读接口，确认这台机器现在能连上 A站
+      try {
+        const r = await rank(acfun(), { channelId: 0, period: 'DAY' })
+        return json(res, 200, { ok: true, sample: r.list[0]?.title || '', count: r.list.length })
+      } catch (e) {
+        return json(res, 200, { ok: false, error: String(e?.message ?? e), code: e?.code || '' })
+      }
+    }
+
+    if (p === '/seen' && method === 'GET') {
+      const seen = readSeen()
+      return json(res, 200, {
+        ok: true,
+        today: Object.keys(seenToday()).length,
+        days: Object.keys(seen).sort().slice(-14),
+      })
+    }
+
+    /* ── 扫码登录：三步握手 ── */
+
+    if (p === '/qr/start' && method === 'POST') {
+      const r = await qr.start()
+      return json(res, 200, r)
+    }
+
+    if (p === '/qr/poll' && method === 'GET') {
+      const key = String(url.searchParams.get('key') || '')
+      if (!key) return json(res, 400, { ok: false, why: '缺少 key' })
+      // ⚠️ 这一步在没人扫码时会挂满 ~120 秒 —— 这是 A站 长轮询的正常行为，不是卡住
+      const r = await qr.poll(key)
+      return json(res, 200, r)
+    }
+
+    if (p === '/qr/save' && method === 'POST') {
+      let body = {}
+      try { body = JSON.parse((await readBody(req)) || '{}') } catch {
+        return json(res, 400, { ok: false, why: '请求体不是 JSON' })
+      }
+      const r = qr.save(String(body.key || ''))
+      if (!r.ok) return json(res, 200, r)
+      try {
+        saveCookie(r.cookie, r.account)
+      } catch (e) {
+        return json(res, 500, { ok: false, why: '存不进配置：' + String(e?.message ?? e) })
+      }
+      // 立刻验一下这份 cookie 到底能不能用（只读接口，不会发评论）
+      let verify = null
+      try {
+        const me = await rank(acfun(), { channelId: 0, period: 'DAY' })
+        verify = { ok: true, sample: me.list[0]?.title || '' }
+      } catch (e) {
+        verify = { ok: false, error: String(e?.message ?? e) }
+      }
+      return json(res, 200, { ok: true, account: r.account, verify, loggedIn: true })
+    }
+
+    if (p === '/qr/drop' && method === 'POST') {
+      let body = {}
+      try { body = JSON.parse((await readBody(req)) || '{}') } catch { body = {} }
+      qr.drop(String(body.key || ''))
+      return json(res, 200, { ok: true })
+    }
+
+    if (p === '/logout' && method === 'POST') {
+      try {
+        saveCookie('', null)
+        return json(res, 200, { ok: true })
+      } catch (e) {
+        return json(res, 500, { ok: false, error: String(e?.message ?? e) })
+      }
+    }
+
+    return json(res, 404, { ok: false, error: '没有这个接口：' + p })
+  }
+
+  try {
+    ctx.effect(() => ctx.webServer.register({
+      kind: 'prefix',
+      path: '/api/acfun-duty',
+      handler: async (req, res) => {
+        if (!trusted(req)) {
+          json(res, 403, { ok: false, error: '只接受本机同源请求' })
+          return
+        }
+        try {
+          await handle(req, res, new URL(req.url, 'http://127.0.0.1'))
+        } catch (e) {
+          log('HTTP 路由出错：' + String(e?.message ?? e))
+          json(res, 500, { ok: false, error: String(e?.message ?? e) })
+        }
+      },
+    }), 'acfun-scroll: /api/acfun-duty 路由')
+  } catch (e) {
+    log('HTTP 路由没挂上：' + String(e?.message ?? e))
+  }
+
+  ctx.effect(() => () => {
+    if (dutyWatchdog) { clearTimeout(dutyWatchdog); dutyWatchdog = null }
+    try { dutyChild?.kill() } catch { /* 已经没了 */ }
+    dutyChild = null
+  }, 'acfun-scroll: 收子进程')
+}
