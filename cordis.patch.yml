@@ -1,0 +1,16 @@
+# ============================================================================
+# dsh-acfun-scroll —— 刷A站
+# ============================================================================
+# 装上之后，profile 只要在 `dsh.profile.bundles` 里列出本包名即生效，
+# 不用再手改 profile 自己的 cordis.patch.yml。
+#
+#   dsh plugin --profile desktop add link:F:\1-NFS\ZZ-7\plugins\dsh-acfun-scroll
+#
+# ⚠️ `name:` 必须与安装后的包名完全一致，否则表现成「装上了但设置页 404」。
+# ============================================================================
+
+- insert:
+    - id: acfun-scroll
+      name: dsh-acfun-scroll
+      config:
+        enabled: true
