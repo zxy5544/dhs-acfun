@@ -1,0 +1,678 @@
+/**
+ * dsh-acfun-scroll —— 浏览器半端（设置里的「刷A站」那一栏）
+ * ============================================================================
+ * ⚠️ client bundle **不是 ESM**，是自注册脚本：
+ *
+ *     window.__ModuleLoader__.load({
+ *       id: '<包名>',                    // 必须等于 package.json 的 name
+ *       factory: (require) => ({ inject: [...], apply(ctx) {...} }),
+ *     })
+ *
+ * 进设置页的写法：slots.inject('settings.section', () => slots.register(
+ *   { name: 'settings.section', id: 'acfun-scroll', order: 40, label: '刷A站' },
+ *   () => h(Panel),
+ * ))
+ *
+ * 数据全走宿主那半的 /api/acfun-duty/*（只读接口 + 配置读写 + 跑一轮）。
+ * ============================================================================
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-acfun-scroll',
+  factory: (require) => {
+    const React = require('react')
+    const h = React.createElement
+
+    const API = '/api/acfun-duty'
+
+    const asJson = async (res) => {
+      if (res.ok) return res.json()
+      const why = res.status === 401 ? '（未登录 / 没权限）' : res.status === 403 ? '（被宿主拦了）' : ''
+      throw new Error('HTTP ' + res.status + why)
+    }
+    const jget = async (p) => asJson(await fetch(API + p, { credentials: 'same-origin' }))
+    const jpost = async (p, body) => asJson(await fetch(API + p, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }))
+
+    /**
+     * 扫码登录面板。
+     *
+     * ⚠️ A站 的 scanResult 是**长轮询**：没人扫码时那一个请求会挂满 ~120 秒才回
+     *    （实测响应头 120.18 秒才到）。所以这里**不能**用 setInterval 一秒一次硬打，
+     *    而是「发一次 → 等它回来 → 再发下一次」。
+     *    这也是为什么面板上要写一句「扫完可能要等一会儿才变成已确认」。
+     */
+    function QrLogin({ loggedIn, onSaved }) {
+      const [phase, setPhase] = React.useState('idle') // idle|starting|waiting|scanned|confirmed|saved|expired|error
+      const [image, setImage] = React.useState('')
+      const [key, setKey] = React.useState('')
+      const [why, setWhy] = React.useState('')
+      const [account, setAccount] = React.useState(null)
+      const [left, setLeft] = React.useState(0)
+      const alive = React.useRef(true)
+      const keyRef = React.useRef('')
+
+      React.useEffect(() => () => { alive.current = false }, [])
+
+      // 倒计时（只是给人看，不决定轮询节奏）
+      React.useEffect(() => {
+        if (!left || phase === 'confirmed' || phase === 'saved') return undefined
+        const t = setInterval(() => setLeft((n) => (n > 0 ? n - 1 : 0)), 1000)
+        t.unref?.()
+        return () => clearInterval(t)
+      }, [left > 0, phase])
+
+      const start = async () => {
+        setPhase('starting'); setWhy(''); setAccount(null); setImage('')
+        try {
+          const r = await jpost('/qr/start')
+          if (!alive.current) return
+          if (!r.ok) { setPhase('error'); setWhy(r.why || '没拿到二维码'); return }
+          setImage(r.image); setKey(r.key); keyRef.current = r.key
+          setLeft(Math.round((r.ttlMs || 120000) / 1000))
+          setPhase('waiting')
+          loop(r.key)
+        } catch (e) { setPhase('error'); setWhy('生成二维码失败：' + e.message) }
+      }
+
+      // 一次挂一个请求，回来再问下一次
+      const loop = async (k) => {
+        while (alive.current && keyRef.current === k) {
+          let r
+          try {
+            r = await jget('/qr/poll?key=' + encodeURIComponent(k))
+          } catch (e) {
+            if (!alive.current) return
+            setPhase('error'); setWhy('轮询失败：' + e.message); return
+          }
+          if (!alive.current || keyRef.current !== k) return
+          if (r.state === 'expired' || r.state === 'gone') {
+            setPhase('expired'); setWhy(r.why || '二维码过期了'); return
+          }
+          if (r.state === 'error') { setPhase('error'); setWhy(r.why || '出错了'); return }
+          if (r.state === 'confirmed') {
+            setPhase('confirmed')
+            setAccount(r.account || null)
+            setWhy(r.note || '')
+            return
+          }
+          if (r.state === 'scanned') { setPhase('scanned'); setWhy(r.why || '扫到了，正在确认…') }
+          // 其它（waiting / 超时）继续问下一次
+        }
+      }
+
+      const save = async () => {
+        try {
+          const r = await jpost('/qr/save', { key: keyRef.current })
+          if (!r.ok) { setWhy(r.why || '没存上'); return }
+          setPhase('saved')
+          setWhy(r.verify?.ok === false ? '存下了，但验的时候连不上 A站：' + (r.verify.error || '') : '存下了 ✓')
+          onSaved?.()
+        } catch (e) { setWhy('保存失败：' + e.message) }
+      }
+
+      const cancel = async () => {
+        const k = keyRef.current
+        keyRef.current = ''
+        setPhase('idle'); setImage(''); setKey('')
+        if (k) { try { await jpost('/qr/drop', { key: k }) } catch { /* 忽略 */ } }
+      }
+
+      const badge = (() => {
+        if (phase === 'saved' || loggedIn) return { text: '已登录', on: true }
+        if (phase === 'confirmed') return { text: '扫到了，等你点确认', on: false }
+        if (phase === 'scanned') return { text: '已扫码，正在确认…', on: false }
+        if (phase === 'waiting') return { text: '等扫码', on: false }
+        if (phase === 'expired') return { text: '过期了', on: false }
+        if (phase === 'error') return { text: '出错了', on: false }
+        return { text: '未登录', on: false }
+      })()
+
+      return h('div', { 'data-af-sec': '' },
+        h(Row, null,
+          h('span', { 'data-af-grow': '', 'data-af-label': '' }, 'A站 登录'),
+          h('span', {
+            'data-af-pill': '',
+            'data-on': badge.on ? '' : undefined,
+            'data-off': badge.on ? undefined : '',
+          }, badge.text)),
+
+        h('div', { 'data-af-note': '' },
+          '扫码只用一次：确认之后 cookie 存在本机的 config.json 里，不上传任何地方。'
+          + '只读功能（看榜单/搜索/详情/评论）**不需要登录**；只有发评论才要。'),
+
+        (phase === 'idle' && !loggedIn) ? h(Row, null,
+          h('button', { 'data-af-btn': '', 'data-af-primary': '', type: 'button', onClick: start },
+            '扫码登录 A站')) : null,
+
+        (phase === 'idle' && loggedIn) ? h(Row, null,
+          h('span', { 'data-af-note': '' }, '现在有一份登录凭证。'),
+          h('button', { 'data-af-btn': '', type: 'button', onClick: start }, '换一个账号')) : null,
+
+        (phase === 'starting') ? h('div', { 'data-af-note': '' }, '正在向 A站 要二维码…') : null,
+
+        image && (phase === 'waiting' || phase === 'scanned' || phase === 'confirmed') ? h('div', {
+          'data-af-sec': '',
+          style: { alignItems: 'center', gap: 6 },
+        },
+          h('img', {
+            src: image, alt: 'A站 登录二维码', width: 150, height: 150,
+            style: { borderRadius: 8, background: '#fff', padding: 6 },
+          }),
+          h('div', { 'data-af-note': '' }, '手机 A站 → 我的 → 扫一扫'),
+          left > 0 ? h('div', { 'data-af-note': '' }, `还剩约 ${left} 秒`) : null,
+        ) : null,
+
+        (phase === 'scanned') ? h('div', { 'data-af-note': '', 'data-warn': '' },
+          '扫到了。在手机上点「确认登录」——点完之后这边**可能还要等一会儿**才变成已确认，'
+          + '因为 A站 那一步是要等它自己回来的。') : null,
+
+        (phase === 'confirmed') ? h(Row, null,
+          h('span', { 'data-af-grow': '', 'data-af-note': '' },
+            account?.name ? `扫到的是：${account.name}` : '扫到了'),
+          h('button', { 'data-af-btn': '', 'data-af-primary': '', type: 'button', onClick: save },
+            '确认，存下这份登录')) : null,
+
+        (phase === 'expired') ? h(Row, null,
+          h('span', { 'data-af-grow': '', 'data-af-note': '', 'data-warn': '' },
+            why || '二维码过期了'),
+          h('button', { 'data-af-btn': '', type: 'button', onClick: start }, '刷新一张')) : null,
+
+        (phase === 'error') ? h('div', { 'data-af-note': '', 'data-bad': '' }, why || '出错了') : null,
+
+        (phase === 'saved') ? h('div', { 'data-af-note': '' }, why || '存下了 ✓') : null,
+
+        (phase !== 'idle' && phase !== 'saved') ? h(Row, null,
+          h('button', { 'data-af-btn': '', type: 'button', onClick: cancel }, '取消')) : null,
+      )
+    }
+
+    const CSS = `
+[data-af-page]{display:flex;flex-direction:column;gap:18px;padding:2px 2px 8px;max-width:640px;}
+[data-af-sec]{display:flex;flex-direction:column;gap:8px;}
+[data-af-h]{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary,#9aa0a6);}
+[data-af-row]{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+[data-af-grow]{flex:1;min-width:0;}
+[data-af-label]{font-size:13px;}
+[data-af-note]{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,#9aa0a6);}
+[data-af-note][data-warn]{color:#d97706;}
+[data-af-note][data-bad]{color:#dc2626;}
+[data-af-sw]{flex:none;width:38px;height:22px;border-radius:11px;border:0;cursor:pointer;position:relative;
+  background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.35));transition:background .15s;padding:0;}
+[data-af-sw][data-on]{background:#3b82f6;}
+[data-af-sw] i{position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;
+  transition:left .15s;display:block;}
+[data-af-sw][data-on] i{left:19px;}
+[data-af-sw][disabled]{opacity:.45;cursor:default;}
+[data-af-btn]{font-size:12px;padding:5px 12px;border-radius:7px;cursor:pointer;
+  border:1px solid var(--dsw-alias-border,rgba(128,128,128,.35));
+  background:var(--dsw-alias-bg-elevated,transparent);color:inherit;}
+[data-af-btn]:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));}
+[data-af-btn][disabled]{opacity:.45;cursor:default;}
+[data-af-btn][data-primary]{background:#3b82f6;border-color:#3b82f6;color:#fff;}
+[data-af-btn][data-danger]{color:#dc2626;border-color:rgba(220,38,38,.4);}
+[data-af-in]{font-size:13px;padding:5px 9px;border-radius:7px;min-width:0;width:100%;box-sizing:border-box;
+  border:1px solid var(--dsw-alias-border,rgba(128,128,128,.35));
+  background:var(--dsw-alias-bg-input,transparent);color:inherit;font-family:inherit;}
+[data-af-in][data-num]{width:76px;}
+[data-af-pre]{font-size:11px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:280px;
+  overflow:auto;padding:9px 11px;border-radius:8px;margin:0;
+  background:var(--dsw-alias-bg-code,rgba(128,128,128,.1));}
+[data-af-pill]{font-size:11px;padding:1px 7px;border-radius:999px;
+  background:var(--dsw-alias-bg-code,rgba(128,128,128,.15));}
+[data-af-pill][data-on]{background:rgba(34,197,94,.18);color:#16a34a;}
+[data-af-pill][data-off]{background:rgba(148,163,184,.2);color:#64748b;}
+`
+
+    function Switch({ on, onClick, disabled, label }) {
+      return h('button', {
+        type: 'button',
+        'data-af-sw': '',
+        'data-on': on ? '' : undefined,
+        role: 'switch',
+        'aria-checked': on ? 'true' : 'false',
+        'aria-label': label || '',
+        disabled: Boolean(disabled),
+        onClick: disabled ? undefined : onClick,
+      }, h('i'))
+    }
+
+    function Row({ children }) {
+      return h('div', { 'data-af-row': '' }, children)
+    }
+
+    function Panel() {
+      const [cfg, setCfg] = React.useState(null)
+      const [meta, setMeta] = React.useState({ channels: {}, sorts: {}, periods: {} })
+      const [modelList, setModelList] = React.useState(null) // null = 还没读到；[] = 空的
+      const [st, setSt] = React.useState(null)
+      const [report, setReport] = React.useState('')
+      const [logText, setLogText] = React.useState('')
+      const [busy, setBusy] = React.useState('')
+      const [msg, setMsg] = React.useState(null)
+      const [tab, setTab] = React.useState('daily')
+      const [dirty, setDirty] = React.useState(false)
+
+      const load = React.useCallback(async () => {
+        try {
+          const c = await jget('/config')
+          setCfg(c.config || {})
+          setMeta({ channels: c.channels || {}, sorts: c.sorts || {}, periods: c.periods || {} })
+        } catch (e) { setMsg({ bad: true, text: '读配置失败：' + e.message }) }
+        try { setSt(await jget('/status')) } catch { /* 状态读不到不影响改配置 */ }
+        try { const m = await jget('/models'); setModelList(m.providers || []) } catch { setModelList([]) }
+      }, [])
+
+      React.useEffect(() => { load() }, [load])
+      React.useEffect(() => {
+        const t = setInterval(async () => {
+          try { setSt(await jget('/status')) } catch { /* 忽略 */ }
+        }, 15_000)
+        t.unref?.()
+        return () => clearInterval(t)
+      }, [])
+
+      const patch = (k, v) => {
+        setCfg((cur) => ({ ...cur, [k]: v }))
+        setDirty(true)
+      }
+
+      // 「用哪个模型跑」下拉：provider|model 拼成一个值，空值 = 跟随当前会话
+      const modelValue = (cfg?.modelProvider && cfg?.modelName)
+        ? String(cfg.modelProvider) + '|' + String(cfg.modelName) : ''
+      const modelOptions = []
+      for (const p of (modelList || [])) for (const m of (p.models || [])) {
+        modelOptions.push({ value: String(p.id) + '|' + String(m.id), label: String(m.name || m.id) })
+      }
+      const pickModel = (v) => {
+        if (!v) { patch('modelProvider', ''); patch('modelName', ''); return }
+        const i = v.indexOf('|')
+        if (i < 0) return
+        // 一次改两个字段，别调用两次 patch（那会把 dirty 设两次，无害但啰嗦）
+        setCfg((cur) => ({ ...cur, modelProvider: v.slice(0, i), modelName: v.slice(i + 1) }))
+        setDirty(true)
+      }
+
+      const save = async () => {
+        setBusy('save')
+        setMsg(null)
+        try {
+          const r = await jpost('/config', cfg)
+          if (r.ok) {
+            setCfg(r.config)
+            setDirty(false)
+            setMsg({ text: '已保存' })
+            try { setSt(await jget('/status')) } catch { /* 忽略 */ }
+          } else setMsg({ bad: true, text: r.error || '保存失败' })
+        } catch (e) { setMsg({ bad: true, text: '保存失败：' + e.message }) }
+        finally { setBusy('') }
+      }
+
+      const runNow = async () => {
+        setBusy('run')
+        setMsg(null)
+        try {
+          const r = await jpost('/run')
+          if (r.ok) setMsg({ text: '已经开跑，结果会写进日报（这一轮大概要几分钟）' })
+          else setMsg({ bad: true, text: r.error || '没跑成' })
+          try { setSt(await jget('/status')) } catch { /* 忽略 */ }
+        } catch (e) { setMsg({ bad: true, text: '没跑成：' + e.message }) }
+        finally { setBusy('') }
+      }
+
+      const stopNow = async () => {
+        setBusy('stop')
+        try {
+          const r = await jpost('/stop')
+          setMsg({ text: r.killed ? '已经停掉这一轮' : '现在没有在跑的一轮' })
+          try { setSt(await jget('/status')) } catch { /* 忽略 */ }
+        } catch (e) { setMsg({ bad: true, text: '停不下来：' + e.message }) }
+        finally { setBusy('') }
+      }
+
+      const probe = async () => {
+        setBusy('probe')
+        setMsg(null)
+        try {
+          const r = await jpost('/probe')
+          setMsg(r.ok
+            ? { text: `连得上 A站 ✓ 拿到 ${r.count} 条（示例：${r.sample || '—'}）` }
+            : { bad: true, text: '连不上 A站：' + (r.error || '未知原因') })
+        } catch (e) { setMsg({ bad: true, text: '自检失败：' + e.message }) }
+        finally { setBusy('') }
+      }
+
+      const loadReport = async () => {
+        try {
+          const r = await jget('/report')
+          setReport(r.text || '（今天还没有日报）')
+        } catch (e) { setReport('读不到：' + e.message) }
+      }
+
+      const loadLog = async () => {
+        try {
+          const r = await jget('/log')
+          setLogText(r.text || '（还没有日志）')
+        } catch (e) { setLogText('读不到：' + e.message) }
+      }
+
+      if (!cfg) {
+        return h('div', { 'data-af-page': '' },
+          h('div', { 'data-af-note': '' }, '正在读设置…'),
+          msg ? h('div', { 'data-af-note': '', 'data-bad': msg.bad ? '' : undefined }, msg.text) : null)
+      }
+
+      const TABS = [
+        ['daily', '日常'],
+        ['prefer', '偏好'],
+        ['interact', '互动'],
+        ['advanced', '高级'],
+      ]
+
+      const tabBtn = ([id, label]) => h('button', {
+        key: id,
+        type: 'button',
+        'data-af-btn': '',
+        'data-primary': tab === id ? '' : undefined,
+        onClick: () => setTab(id),
+      }, label)
+
+      return h('div', { 'data-af-page': '' },
+        // ── 顶部：状态 ───────────────────────────────────────────
+        h('div', { 'data-af-sec': '' },
+          h(Row, null,
+            h('span', { 'data-af-label': '', style: { fontWeight: 600 } }, '刷A站'),
+            st ? h('span', {
+              'data-af-pill': '',
+              'data-on': st.running ? '' : undefined,
+              'data-off': st.running ? undefined : '',
+            }, st.running ? '正在跑' : '空闲') : null,
+            st ? h('span', { 'data-af-note': '' }, `今天挑了 ${st.pickedToday} 条 · 自动跑 ${st.autoToday}/${st.perDay || 0}`) : null),
+          st ? h('div', { 'data-af-note': '' },
+            `日报：${st.report}`) : null,
+          st ? h('div', { 'data-af-note': '' },
+            `窗口：${st.windows.noon.label} ${st.windows.noon.start}–${st.windows.noon.end}`
+            + `（${st.windows.noon.open ? '开' : '关'}）· `
+            + `${st.windows.night.label} ${st.windows.night.start}–${st.windows.night.end}`
+            + `（${st.windows.night.open ? '开' : '关'}）`) : null,
+          h(Row, null,
+            h('button', {
+              'data-af-btn': '', 'data-primary': '', type: 'button',
+              disabled: Boolean(busy) || Boolean(st?.running),
+              onClick: runNow,
+            }, busy === 'run' ? '正在起…' : '现在跑一轮'),
+            st?.running ? h('button', {
+              'data-af-btn': '', 'data-danger': '', type: 'button',
+              disabled: busy === 'stop', onClick: stopNow,
+            }, '停掉这一轮') : null,
+            h('button', { 'data-af-btn': '', type: 'button', disabled: busy === 'probe', onClick: probe },
+              busy === 'probe' ? '正在试…' : '测一下能不能连上 A站')),
+          msg ? h('div', {
+            'data-af-note': '',
+            'data-bad': msg.bad ? '' : undefined,
+          }, msg.text) : null),
+
+        // ── 页签 ────────────────────────────────────────────────
+        h(Row, null, ...TABS.map(tabBtn)),
+
+        // ── 日常 ────────────────────────────────────────────────
+        tab === 'daily' ? h('div', { 'data-af-sec': '' },
+          h('div', { 'data-af-h': '' }, '每天自动刷'),
+          h(Row, null,
+            h(Switch, {
+              on: Boolean(cfg.peakValley),
+              label: '每天自动刷',
+              onClick: () => patch('peakValley', !cfg.peakValley),
+            }),
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '在下面的窗口里自己跑'),
+            h('span', { 'data-af-note': '' }, '关着 = 只手动')),
+          cfg.peakValley ? h('div', { 'data-af-sec': '', style: { paddingLeft: 14 } },
+            h(Row, null,
+              h(Switch, { on: Boolean(cfg.noon), label: '中午窗口', onClick: () => patch('noon', !cfg.noon) }),
+              h('span', { 'data-af-label': '' }, `中午 ${'12:00'}–${'14:00'}`)),
+            h(Row, null,
+              h(Switch, { on: Boolean(cfg.night), label: '晚上窗口', onClick: () => patch('night', !cfg.night) }),
+              h('span', { 'data-af-label': '' }, `晚上 ${'20:00'}–${'23:00'}`)),
+          ) : null,
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '每天最多跑几次'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 0, max: 10,
+              value: String(cfg.perDay ?? 1),
+              onChange: (e) => patch('perDay', Math.max(0, Math.min(Number(e.target.value) || 0, 10))),
+            }),
+            h('span', { 'data-af-note': '' }, '0 = 只手动')),
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '每轮最多挑几条写进日报'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 1, max: 10,
+              value: String(cfg.pickPerRound ?? 3),
+              onChange: (e) => patch('pickPerRound', Math.max(1, Math.min(Number(e.target.value) || 3, 10))),
+            })),
+          h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '刷哪里'),
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '来源'),
+            h('select', {
+              'data-af-in': '', style: { width: 160 },
+              value: cfg.source || 'both',
+              onChange: (e) => patch('source', e.target.value),
+            },
+              h('option', { value: 'both' }, '榜单 + 关键词'),
+              h('option', { value: 'rank' }, '只看榜单'),
+              h('option', { value: 'search' }, '只搜关键词'))),
+          (cfg.source === 'rank' || cfg.source === 'both') ? h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '榜单'),
+            h('select', {
+              'data-af-in': '', style: { width: 190 },
+              value: String(cfg.channelId ?? 0),
+              onChange: (e) => patch('channelId', Number(e.target.value)),
+            }, ...Object.entries(meta.channels).map(([id, name]) =>
+              h('option', { key: id, value: id }, name))),
+            h('select', {
+              'data-af-in': '', style: { width: 100 },
+              value: cfg.rankPeriod || 'DAY',
+              onChange: (e) => patch('rankPeriod', e.target.value),
+            }, ...Object.entries(meta.periods).map(([id, name]) =>
+              h('option', { key: id, value: id }, name)))) : null,
+          (cfg.source === 'search' || cfg.source === 'both') ? h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '搜索排序'),
+            h('select', {
+              'data-af-in': '', style: { width: 130 },
+              value: String(cfg.searchSort ?? 5),
+              onChange: (e) => patch('searchSort', Number(e.target.value)),
+            }, ...Object.entries(meta.sorts).map(([id, name]) =>
+              h('option', { key: id, value: id }, name)))) : null,
+          h('div', { 'data-af-note': '' },
+            'A站 的榜单每个频道每个周期固定 10 条（翻页参数实测无效），'
+            + '所以想要更多候选就多填几个关键词 —— 搜索是能翻页的。'),
+        ) : null,
+
+        // ── 偏好 ────────────────────────────────────────────────
+        tab === 'prefer' ? h('div', { 'data-af-sec': '' },
+          h('div', { 'data-af-h': '' }, '它按什么说话（人设提示词）'),
+          h('textarea', {
+            'data-af-in': '', rows: 4, style: { resize: 'vertical' },
+            value: String(cfg.personaPrompt || ''),
+            placeholder: '留空就按中性说话。例如：说话短、别用感叹号、像朋友随手发的一条消息。',
+            onChange: (e) => patch('personaPrompt', e.target.value),
+          }),
+          h('div', { 'data-af-h': '' }, '关注关键词（一行一个，空了用内置那几组）'),
+          h('textarea', {
+            'data-af-in': '', rows: 4, style: { resize: 'vertical' },
+            value: (cfg.keywords || []).join('\n'),
+            placeholder: '动画\n手书\n鬼畜\nMMD',
+            onChange: (e) => patch('keywords', e.target.value.split('\n').map((s) => s.trim()).filter(Boolean)),
+          }),
+          h('div', { 'data-af-h': '' }, '排除词（一行一个，标题/简介/标签/UP 里出现就整条跳过）'),
+          h('textarea', {
+            'data-af-in': '', rows: 3, style: { resize: 'vertical' },
+            value: (cfg.excludeWords || []).join('\n'),
+            onChange: (e) => patch('excludeWords', e.target.value.split('\n').map((s) => s.trim()).filter(Boolean)),
+          }),
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '日报写多细'),
+            h('select', {
+              'data-af-in': '', style: { width: 150 },
+              value: cfg.reportLevel || 'full',
+              onChange: (e) => patch('reportLevel', e.target.value),
+            },
+              h('option', { value: 'full' }, '完整'),
+              h('option', { value: 'brief' }, '薄版'),
+              h('option', { value: 'off' }, '不写日报'))),
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '你的 A站 昵称（日报里用它称呼你）'),
+            h('input', {
+              'data-af-in': '', style: { width: 180 },
+              value: String(cfg.ownerName || ''),
+              onChange: (e) => patch('ownerName', e.target.value),
+            })),
+        ) : null,
+
+        // ── 互动 ────────────────────────────────────────────────
+        tab === 'interact' ? h('div', { 'data-af-sec': '' },
+          h('div', { 'data-af-h': '' }, '拿你的号说话'),
+          h(Row, null,
+            h(Switch, {
+              on: Boolean(cfg.autoComment),
+              label: '自动评论并 @ 你',
+              onClick: () => patch('autoComment', !cfg.autoComment),
+            }),
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '自动评论并 @ 你'),
+            h('span', { 'data-af-note': '' }, '默认关 —— 开了就是用你的号在别人视频下发评论')),
+          cfg.autoComment ? h('div', { 'data-af-sec': '', style: { paddingLeft: 14 } },
+            h(Row, null,
+              h('span', { 'data-af-grow': '', 'data-af-label': '' }, '每轮最多发几条'),
+              h('input', {
+                'data-af-in': '', 'data-num': '', type: 'number', min: 1, max: 5,
+                value: String(cfg.commentPerRound ?? 1),
+                onChange: (e) => patch('commentPerRound', Math.max(1, Math.min(Number(e.target.value) || 1, 5))),
+              })),
+            h(Row, null,
+              h('span', { 'data-af-grow': '', 'data-af-label': '' }, '要 @ 谁（A站 昵称，写进评论正文）'),
+              h('input', {
+                'data-af-in': '', style: { width: 180 },
+                value: String(cfg.mentionName || ''),
+                placeholder: '留空 = 不发评论',
+                onChange: (e) => patch('mentionName', e.target.value),
+              })),
+            h(Row, null,
+              h('span', { 'data-af-grow': '', 'data-af-label': '' }, '评论长度'),
+              h('select', {
+                'data-af-in': '', style: { width: 130 },
+                value: cfg.commentLength || 'medium',
+                onChange: (e) => patch('commentLength', e.target.value),
+              },
+                h('option', { value: 'short' }, '短（≤15 字）'),
+                h('option', { value: 'medium' }, '中（≤40 字）'),
+                h('option', { value: 'long' }, '长（≤100 字）'))),
+            h('div', { 'data-af-note': '', 'data-warn': '' },
+              '⚠️ 发评论这条路径在本机**没有实测成功过**（开发时没有账号），第一次真发请你自己盯着看一眼。'),
+          ) : null,
+
+          // ⭐ 扫码登录面板（三步握手放在宿主侧；这里只画图 + 一次挂一个长轮询）
+          h(QrLogin, {
+            loggedIn: Boolean(st?.loggedIn),
+            onSaved: () => { load() },
+          }),
+
+          h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '手动填 cookie（扫码不成功时的兜底）'),
+          h('textarea', {
+            'data-af-in': '', rows: 2, style: { resize: 'vertical' },
+            value: String(cfg.cookie || ''),
+            placeholder: 'acPass_ticket=…; _did=…; ac_username=…',
+            onChange: (e) => patch('cookie', e.target.value),
+          }),
+          h('div', { 'data-af-note': '' },
+            '它只存在你本机的插件家目录里（config.json），不上传任何地方。'
+            + '不需要发评论就留空 —— 只读功能全都不要登录。'),
+        ) : null,
+
+        // ── 高级 ────────────────────────────────────────────────
+        tab === 'advanced' ? h('div', { 'data-af-sec': '' },
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '一轮最多跑多久（分钟）'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 1, max: 120,
+              value: String(cfg.runTimeoutMinutes ?? 20),
+              onChange: (e) => patch('runTimeoutMinutes', Math.max(1, Math.min(Number(e.target.value) || 20, 120))),
+            })),
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '两次手动之间至少隔几分钟'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 0, max: 60,
+              value: String(cfg.manualCooldownMin ?? 3),
+              onChange: (e) => patch('manualCooldownMin', Math.max(0, Math.min(Number(e.target.value) || 0, 60))),
+            })),
+          // 「用哪个模型跑」—— 装的时候定一次就好，不是每天要动的东西
+          h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '用哪个模型跑'),
+          h('select', {
+            'data-af-in': '', style: { width: 320 },
+            value: modelValue,
+            onChange: (e) => pickModel(e.target.value),
+          },
+            h('option', { value: '' }, '跟随当前会话选的模型（默认）'),
+            (modelValue && !modelOptions.some((o) => o.value === modelValue))
+              ? h('option', { value: modelValue }, modelValue.replace('|', ' / ') + '（当前设置）') : null,
+            ...(modelList || []).map((p) => h('optgroup', {
+              key: String(p.id),
+              label: String(p.name || p.id) + (String(p.id) === 'deepseek-account' ? ' · 账号登录' : ' · 需要 API key'),
+            }, (p.models || []).map((m) => h('option', {
+              key: String(p.id) + '|' + String(m.id),
+              value: String(p.id) + '|' + String(m.id),
+            }, String(m.name || m.id))))),
+          ),
+          h('div', { 'data-af-note': '' },
+            '它每轮是另起一个 headless 会话跑的 —— 默认用你在会话里选的那个模型；'
+            + '想固定用某个（比如更省 / 更强），就在这里选。改完下一轮生效，不用重启。'),
+          h('div', { 'data-af-note': '' },
+            '值班轮跑在另一个 profile，只有 DeepSeek 两条路由，所以这里也只列这两条。'
+            + '出厂配置走账号那条（不用 API key）。'),
+          modelList === null ? h('div', { 'data-af-note': '' }, '模型列表读取中…') : null,
+          (modelList && modelList.length === 0)
+            ? h('div', { 'data-af-note': '' }, '没读到可列的模型 —— 仍然可以「跟随当前会话」。') : null,
+          h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '它的地盘'),
+          st ? h('div', { 'data-af-note': '' }, `家目录：${st.home}`) : null,
+          st ? h('div', { 'data-af-note': '' }, `日报：${st.report}`) : null,
+          h(Row, null,
+            h('button', { 'data-af-btn': '', type: 'button', onClick: loadReport }, '看今天的日报'),
+            h('button', { 'data-af-btn': '', type: 'button', onClick: loadLog }, '看日志')),
+          report ? h('pre', { 'data-af-pre': '' }, report) : null,
+          logText ? h('pre', { 'data-af-pre': '' }, logText) : null,
+          h('div', { 'data-af-note': '', 'data-warn': '' },
+            '⚠️ A站 没有公开的「按视频取字幕」接口 —— 这个插件**不读字幕**，'
+            + '它读的是标题、简介、标签、评论和互动数。日报里不会假装看过视频内容。'),
+        ) : null,
+
+        // ── 保存条 ──────────────────────────────────────────────
+        h(Row, null,
+          h('button', {
+            'data-af-btn': '', 'data-primary': '', type: 'button',
+            disabled: Boolean(busy) || !dirty,
+            onClick: save,
+          }, busy === 'save' ? '正在存…' : (dirty ? '保存' : '已保存')),
+          dirty ? h('span', { 'data-af-note': '', 'data-warn': '' }, '有改动还没保存') : null),
+      )
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const style = document.createElement('style')
+        style.setAttribute('data-plugin-css', 'dsh-acfun-scroll')
+        style.textContent = CSS
+        document.head.appendChild(style)
+        ctx.effect(() => () => style.remove(), 'dsh-acfun-scroll: 设置页样式')
+
+        const slots = (typeof ctx.get === 'function' ? ctx.get('slots') : undefined) || ctx.slots
+        if (!slots) return
+        slots.inject('settings.section', () => slots.register(
+          { name: 'settings.section', id: 'acfun-scroll', order: 40, label: '刷A站' },
+          () => h(Panel),
+        ))
+      },
+    }
+  },
+})
