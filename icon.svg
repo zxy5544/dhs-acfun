@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" role="img" aria-label="刷A站">
+  <defs>
+    <clipPath id="afScrollClip">
+      <rect x="8" y="9" width="20" height="18" rx="4"/>
+    </clipPath>
+  </defs>
+  <!-- 一叠「正在往下滑」的卡片：最上面那张是亮的，下面两张露出边 -->
+  <rect x="9.5" y="12.5" width="17" height="13" rx="3" fill="#c7d7ea"/>
+  <rect x="8.5" y="10.5" width="19" height="14" rx="3.2" fill="#9fb9d6"/>
+  <rect x="7.5" y="8.5" width="21" height="15" rx="3.5" fill="#2f6fb3"/>
+  <!-- 亮卡片里的播放三角 -->
+  <path d="M15.6 13.2 L22.2 16 L15.6 18.8 Z" fill="#ffffff"/>
+  <!-- 下滑的箭头：说明这是「刷」而不是「看」 -->
+  <g clip-path="url(#afScrollClip)">
+    <path d="M24.4 20.4 L24.4 27.6" stroke="#e8833a" stroke-width="2" stroke-linecap="round"/>
+    <path d="M21.9 25.1 L24.4 27.7 L26.9 25.1" stroke="#e8833a" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </g>
+</svg>
