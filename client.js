@@ -250,7 +250,11 @@ window.__ModuleLoader__.load({
       const [modelList, setModelList] = React.useState(null) // null = 还没读到；[] = 空的
       const [st, setSt] = React.useState(null)
       const [report, setReport] = React.useState('')
+      const [reportDay, setReportDay] = React.useState('')
       const [logText, setLogText] = React.useState('')
+      const [memoryText, setMemoryText] = React.useState('')
+      const [memoryMeta, setMemoryMeta] = React.useState(null)
+      const [growth, setGrowth] = React.useState(null)
       const [busy, setBusy] = React.useState('')
       const [msg, setMsg] = React.useState(null)
       const [tab, setTab] = React.useState('daily')
@@ -345,10 +349,16 @@ window.__ModuleLoader__.load({
         finally { setBusy('') }
       }
 
-      const loadReport = async () => {
+      const loadGrowth = async () => {
+        try { setGrowth(await jget('/growth')) }
+        catch (e) { setGrowth({ ok: false, brief: '读不到：' + e.message }) }
+      }
+
+      const loadReport = async (day) => {
         try {
-          const r = await jget('/report')
-          setReport(r.text || '（今天还没有日报）')
+          const r = await jget('/report' + (day ? '?day=' + encodeURIComponent(day) : ''))
+          setReportDay(r.day || day || '')
+          setReport(r.text || `（${r.day || day || '今天'} 还没有日报）`)
         } catch (e) { setReport('读不到：' + e.message) }
       }
 
@@ -357,6 +367,14 @@ window.__ModuleLoader__.load({
           const r = await jget('/log')
           setLogText(r.text || '（还没有日志）')
         } catch (e) { setLogText('读不到：' + e.message) }
+      }
+
+      const loadMemory = async () => {
+        try {
+          const r = await jget('/memory')
+          setMemoryMeta({ chars: r.chars, limit: r.limit, over: r.over, path: r.path })
+          setMemoryText(r.text || '（还没有记忆 —— 下一轮结束后会写第一条）')
+        } catch (e) { setMemoryText('读不到：' + e.message) }
       }
 
       if (!cfg) {
@@ -369,6 +387,7 @@ window.__ModuleLoader__.load({
         ['daily', '日常'],
         ['prefer', '偏好'],
         ['interact', '互动'],
+        ['growth', '成长'],
         ['advanced', '高级'],
       ]
 
@@ -513,6 +532,16 @@ window.__ModuleLoader__.load({
             onChange: (e) => patch('excludeWords', e.target.value.split('\n').map((s) => s.trim()).filter(Boolean)),
           }),
           h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '同一个 UP 多出现一条扣几分'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 0, max: 100,
+              value: String(cfg.upDiversity ?? 8),
+              onChange: (e) => patch('upDiversity', Math.max(0, Math.min(Number(e.target.value) || 0, 100))),
+            })),
+          h('div', { 'data-af-note': '' },
+            'A站 的榜单和搜索常被同一个 UP 刷屏（实测综合榜里一个人占好几条）。'
+            + '这里调大就能让不同 UP 挤进前排，日报不至于天天是同一批人。0 = 不降权。'),
+          h(Row, null,
             h('span', { 'data-af-grow': '', 'data-af-label': '' }, '日报写多细'),
             h('select', {
               'data-af-in': '', style: { width: 150 },
@@ -590,6 +619,26 @@ window.__ModuleLoader__.load({
             + '不需要发评论就留空 —— 只读功能全都不要登录。'),
         ) : null,
 
+        // ── 成长 ──────────────────────────────────────────────────
+        tab === 'growth' ? h('div', { 'data-af-sec': '' },
+          h('div', { 'data-af-note': '' },
+            '它不是一台筛选机 —— 会下判断、被事实检验、被打脸了就改写。'
+            + '判断被检验 ≥2 次还站得住，才固化成立场，进而影响它怎么挑。'),
+          h(Row, null,
+            h('button', { 'data-af-btn': '', 'data-primary': '', type: 'button', onClick: loadGrowth },
+              growth ? '刷新' : '看判断账本')),
+          growth ? h('div', { 'data-af-sec': '', style: { gap: 6 } },
+            h(Row, null,
+              h('span', { 'data-af-pill': '' }, `阶段 ${growth.stage ?? 0}`),
+              h('span', { 'data-af-note': '' },
+                `${growth.claims ?? 0} 条判断 · ${growth.stances?.length ?? 0} 条立场`
+                + `（站住 ${growth.solidThreshold ?? 2} 次才固化）`)),
+            h('pre', { 'data-af-pre': '' }, growth.brief || '（读不到内容）'),
+            h('div', { 'data-af-note': '' },
+              '这张账本每轮都会带进它的提示词 —— 你看到的就是它下次思考时带在脑子里的东西。'),
+          ) : null,
+        ) : null,
+
         // ── 高级 ────────────────────────────────────────────────
         tab === 'advanced' ? h('div', { 'data-af-sec': '' },
           h(Row, null,
@@ -633,17 +682,39 @@ window.__ModuleLoader__.load({
           modelList === null ? h('div', { 'data-af-note': '' }, '模型列表读取中…') : null,
           (modelList && modelList.length === 0)
             ? h('div', { 'data-af-note': '' }, '没读到可列的模型 —— 仍然可以「跟随当前会话」。') : null,
+          // ── 记忆 ──────────────────────────────────────────────
+          h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '它的记忆'),
+          h('div', { 'data-af-note': '' },
+            '每轮先读记忆、写完日报再更新。记的是你的口味、反复出现的 UP、踩过的坑 —— '
+            + '上限 2000 字，超了它自己会压缩。'),
+          h(Row, null,
+            h('button', { 'data-af-btn': '', 'data-primary': '', type: 'button', onClick: loadMemory }, '看记忆'),
+            memoryMeta ? h('span', {
+              'data-af-note': '',
+              'data-bad': memoryMeta.over ? '' : undefined,
+            }, `${memoryMeta.chars}/${memoryMeta.limit} 字${memoryMeta.over ? '（超了，下一轮会压缩）' : ''}`) : null),
+          memoryText ? h('pre', { 'data-af-pre': '' }, memoryText) : null,
+
           h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '它的地盘'),
           st ? h('div', { 'data-af-note': '' }, `家目录：${st.home}`) : null,
           st ? h('div', { 'data-af-note': '' }, `日报：${st.report}`) : null,
           h(Row, null,
-            h('button', { 'data-af-btn': '', type: 'button', onClick: loadReport }, '看今天的日报'),
+            h('button', { 'data-af-btn': '', type: 'button', onClick: () => loadReport() }, '看今天的日报'),
+            (st?.reports?.length > 1) ? h('select', {
+              'data-af-in': '', style: { width: 130 },
+              value: '',
+              onChange: (e) => { if (e.target.value) loadReport(e.target.value) },
+            },
+              h('option', { value: '' }, `历史（${st.reports.length} 份）`),
+              ...st.reports.map((d) => h('option', { key: d, value: d }, d)),
+            ) : null,
             h('button', { 'data-af-btn': '', type: 'button', onClick: loadLog }, '看日志')),
+          report ? h('div', { 'data-af-note': '' }, `日报：${reportDay || '今天'}`) : null,
           report ? h('pre', { 'data-af-pre': '' }, report) : null,
           logText ? h('pre', { 'data-af-pre': '' }, logText) : null,
           h('div', { 'data-af-note': '', 'data-warn': '' },
-            '⚠️ A站 没有公开的「按视频取字幕」接口 —— 这个插件**不读字幕**，'
-            + '它读的是标题、简介、标签、评论和互动数。日报里不会假装看过视频内容。'),
+            '⚠️ A站 没有公开的字幕/弹幕接口 —— 插件用 headless 浏览器打开视频页来读弹幕、截图。'
+            + '所以机器上要有 Chrome 或 Edge。'),
         ) : null,
 
         // ── 保存条 ──────────────────────────────────────────────
