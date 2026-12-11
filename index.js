@@ -32,10 +32,16 @@ import {
 } from './lib/acfun.mjs'
 import { pick, outline, DEFAULT_KEYWORDS } from './lib/pick.mjs'
 import { createQrLogin, looksLoggedIn } from './lib/acfunqr.mjs'
+import { inspectVideoPage, browserAvailable } from './lib/browser.mjs'
+import {
+  growthBrief, addClaim, checkClaim, reviseClaim, compactGrowth,
+  stances, readGrowth, SOLID_THRESHOLD, STANCE_LIMIT, CLAIM_LIMIT,
+} from './lib/growth.mjs'
 import {
   DEFAULTS, WINDOWS, files, homeDir, readConfig, writeConfig, log, tailLog,
   dayKey, inWindow, readSeen, markSeen, seenToday, countPickedToday,
   readReport, writeReport, reportPath, listReports, readState, bumpState,
+  MEMORY_LIMIT, charCount, readMemory, appendMemory, writeMemory,
 } from './lib/store.mjs'
 
 export const name = 'acfun-scroll'
@@ -207,6 +213,8 @@ function charterText() {
 function promptFor(c, g) {
   const f = files()
   const want = Math.max(1, Math.min(num(c.pickPerRound) || 3, 10))
+  const memory = readMemory()
+  const memChars = charCount(memory)
   return [
     charterText(),
     '',
@@ -217,8 +225,22 @@ function promptFor(c, g) {
     `- 最多挑：${want} 条`,
     `- 日报：${reportPath()}（用 acfun_duty_report 追加，不要自己写文件）`,
     `- 判重表：${f.seen}（用 acfun_duty_seen 记，不要自己写）`,
+    `- 记忆：${memory ? `${memChars} 字，全文在下面` : '（空的，这是第一天）'}`,
     c.ownerName ? `- 使用者在这边叫：${c.ownerName}` : '',
     c.personaPrompt ? `\n## 使用者要你怎么说话\n${String(c.personaPrompt).slice(0, 4000)}` : '',
+    '',
+    '## 记忆（之前几轮攒下来的，写日报前先读）',
+    memory || '（还没有记忆 —— 这一轮结束后写第一条）',
+    memChars > MEMORY_LIMIT
+      ? `\n⚠️ 记忆已经 ${memChars} 字，超过 ${MEMORY_LIMIT} 字上限了！这一轮请务必用 acfun_memory_compress 压到 ${MEMORY_LIMIT} 字以内（把重复的、过时的、没有长期价值的合掉，保留"使用者口味 / 反复出现的 UP / 踩过的坑"）。`
+      : '',
+    '',
+    '## 我的判断账本（思考与成长 —— 每轮先读）',
+    growthBrief(),
+    '',
+    '⚠️ 账本里的判断分三档：「我认下的」（检验≥2次还站得住）要影响你怎么挑；'
+    + '「验过一次的」还在观察；「被推翻过的」别再这么说。'
+    + '**没被检验过的判断只是"我猜的"** —— 别拿它当立场。',
     '',
     `## 候选清单（宿主已按设置筛过、打过分；${g.candidates.length} 条进榜）`,
     '',
@@ -233,7 +255,27 @@ function promptFor(c, g) {
     '',
     '## 现在开始',
     '从上面的候选里挑，真的去看一眼（acfun_video / acfun_comments），然后写日报。',
-    '看完的记进判重表。挑不出来就如实说今天没什么值得看的。',
+    '看完的记进判重表。',
+    `最后**更新记忆**：用 acfun_memory_append 把"今天值得长期记住的东西"添进去`
+      + `（使用者的口味变化、反复出现的 UP、踩过的坑、挑中/挑错的教训）；`
+      + `如果上面提示了超限，就用 acfun_memory_compress 压回 ${MEMORY_LIMIT} 字以内。`
+      + '记忆只记有长期价值的，不要把整份日报抄进去。',
+    '',
+    '## 思考与成长（这一轮要做的事）',
+    '别只是"挑了三条然后写日报" —— 要真的想一遍，并按五步走：',
+    '1. **表态**：这一轮先下 1–2 条判断（acfun_claim_add），说清"我以为什么、凭什么"。'
+      + '比如「我以为这个 UP 的搬运不值得挑，因为他上次那条就是搬的」。'
+      + '判断里带上依据（basis），并尽量带上 ac 号。',
+    '2. **撞上**：去看（acfun_video / acfun_comments / acfun_danmaku）。'
+      + '如果你之前的某条判断跟今天看到的东西对上了 —— **就去检验它**：'
+      + `acfun_claim_check 传编号、held=true（站住）或 false（被打脸），并写清后来发生了什么。`
+      + `一条判断要被检验 ≥${SOLID_THRESHOLD} 次才"固化"成立场。`,
+    '3. **落差**：被打脸的判断别藏着 —— 用 acfun_claim_revise 改写它，写清为什么改。'
+      + '改写过就要重新检验，不能算数。',
+    '4. **回顾**：看一眼账本（acfun_growth），想想"我现在认下什么了、哪些还在猜"。',
+    '5. 账本超限时用 acfun_growth_compress 收拾（只留站住的 + 几条最新的猜）。',
+    '',
+    '挑不出来就如实说今天没什么值得看的 —— 这本身也可以是一条判断。',
   ].filter((x) => x !== '').join('\n')
 }
 
@@ -745,6 +787,204 @@ export function apply(ctx) {
     },
   })
 
+  /* ── 记忆（跨天累积，上限 2000 字） ── */
+
+  tool({
+    name: 'acfun_memory',
+    description: '读刷A站的长期记忆（之前几轮攒下来的：使用者口味、反复出现的 UP、踩过的坑等）。'
+      + '写日报前先读一眼，看看今天有没有跟以前呼应的。返回 { text, chars, limit, over }。',
+    parameters: {},
+    async execute() {
+      const text = readMemory()
+      return safe({
+        ok: true,
+        text,
+        chars: charCount(text),
+        limit: MEMORY_LIMIT,
+        over: charCount(text) > MEMORY_LIMIT,
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_memory_append',
+    description: '往长期记忆里追加一段（只记有长期价值的东西：口味变化、反复出现的 UP、踩过的坑、挑中/挑错的教训）。'
+      + '不要把整份日报抄进去。返回 over=true 表示已超 2000 字，该用 acfun_memory_compress 压缩。',
+    parameters: {
+      text: { type: 'string', description: '要记下的内容（建议一两行，带日期）' },
+    },
+    async execute(args) {
+      return safe(appendMemory(args.text))
+    },
+  })
+
+  tool({
+    name: 'acfun_memory_compress',
+    description: '压缩长期记忆：把精简后的全文整体写回（上限 2000 字）。'
+      + '先调 acfun_memory 读全文，再决定保留什么 —— 合并重复的、删过时的，保留使用者口味/常出现的 UP/踩过的坑。'
+      + '压完还是 over=true 就再压一次。',
+    parameters: {
+      text: { type: 'string', description: '压缩后的记忆全文（不要超过 2000 字）' },
+    },
+    async execute(args) {
+      return safe(writeMemory(args.text))
+    },
+  })
+
+  /* ── 用浏览器看页面（弹幕 / 字幕 / 画面） ── */
+
+  tool({
+    name: 'acfun_danmaku',
+    description: '用浏览器打开 A站 视频页，读**弹幕**（带时间戳）和字幕。'
+      + 'A站 的弹幕没有可用的公开接口（实测一直报参数错），只能从页面上读。'
+      + '弹幕比简介更能说明视频里到底发生了什么 —— 判断值不值得看时优先用它。'
+      + '⚠️ 每次要起一个 headless 浏览器、约 10–15 秒，别对每条候选都调。',
+    parameters: {
+      ac: { type: 'number', description: 'ac 号' },
+      limit: { type: 'number', description: '最多返回几条弹幕，默认 40' },
+      keepMerged: { type: 'boolean', description: '是否保留被 A站 合并的重复弹幕（默认不保留）' },
+    },
+    async execute(args) {
+      const ac = num(args.ac)
+      if (!ac) throw new Error('需要 ac 号')
+      const limit = Math.max(1, Math.min(num(args.limit) || 40, 200))
+      const r = await inspectVideoPage(ac, {
+        keepMerged: Boolean(args.keepMerged),
+        wantScreenshot: false,
+        log: (m) => log(m),
+      })
+      if (!r.ok) return safe({ ok: false, ac, error: r.error, title: r.title || '' })
+      return safe({
+        ok: true,
+        ac,
+        title: r.title,
+        count: r.danmaku.length,
+        elapsedMs: r.elapsedMs,
+        subtitle: r.subtitle || '',
+        flying: r.flying || [],
+        list: r.danmaku.slice(0, limit),
+        note: r.subtitle ? '' : '这条没有字幕（A站 的 .subtitle 是空的）—— 只有弹幕能看',
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_screenshot',
+    description: '用浏览器打开 A站 视频页并**截一张图**（返回 PNG 的 base64）。'
+      + '想知道"这条到底拍了什么"时用 —— 画面能说明标题和简介说不了的事。'
+      + '⚠️ 每次约 10–15 秒，挑准了再用。',
+    parameters: {
+      ac: { type: 'number', description: 'ac 号' },
+    },
+    async execute(args) {
+      const ac = num(args.ac)
+      if (!ac) throw new Error('需要 ac 号')
+      const r = await inspectVideoPage(ac, { wantScreenshot: true, log: (m) => log(m) })
+      if (!r.ok) return safe({ ok: false, ac, error: r.error })
+      return safe({
+        ok: true,
+        ac,
+        title: r.title,
+        elapsedMs: r.elapsedMs,
+        danmakuCount: r.danmaku.length,
+        // 截图可能很大，别塞进工具结果里 —— 给个提示，让模型用 danmaku 工具看内容
+        imageBytes: r.screenshot ? Math.round(r.screenshot.length * 0.75) : 0,
+        screenshot: r.screenshot,
+        note: '这是页面截图（base64 PNG）。想读文字用 acfun_danmaku。',
+      })
+    },
+  })
+
+  /* ── 思考与成长：判断账本 ── */
+
+  tool({
+    name: 'acfun_growth',
+    description: '看我的判断账本和成长阶段：哪些判断站住了、哪些被推翻、我认下了什么。'
+      + '**每轮开始先读它** —— 固化的立场会影响这一轮怎么挑。',
+    parameters: {},
+    async execute() {
+      const g = readGrowth()
+      return safe({
+        ok: true,
+        brief: growthBrief(),
+        stage: g.stage,
+        claims: g.claims.length,
+        stances: stances().map((c) => ({ id: c.id, text: c.text, held: c.held })),
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_claim_add',
+    description: '记一条判断（表态）：我以为什么、凭什么。'
+      + '⚠️ **没被检验过的判断只是"我猜的"** —— 记下来之后要真的去看，然后用 acfun_claim_check 检验它。',
+    parameters: {
+      text: { type: 'string', description: '判断本身（一句话，如「这个 UP 的搬运不值得挑」）' },
+      basis: { type: 'string', description: '当时凭什么（看到了什么）' },
+      ac: { type: 'number', description: '跟哪个视频有关（可选）' },
+    },
+    async execute(args) {
+      return safe(addClaim({ text: args.text, basis: args.basis, ac: num(args.ac) }))
+    },
+  })
+
+  tool({
+    name: 'acfun_claim_check',
+    description: '检验一条判断（撞上）：后来发生了什么，它站住了还是被打脸了。'
+      + `一条判断要被检验 ≥${SOLID_THRESHOLD} 次还站得住，才固化成立场。`
+      + '**这是成长的唯一来源** —— 没检验过的判断永远只是猜的。'
+      + 'id 记不住可以传判断原文的一段。',
+    parameters: {
+      id: { type: 'string', description: '判断编号（如 cixxx）或原文片段' },
+      held: { type: 'boolean', description: 'true=站住了 / false=被打脸了' },
+      note: { type: 'string', description: '后来发生了什么（凭据）' },
+    },
+    async execute(args) {
+      return safe(checkClaim({ id: args.id, held: args.held === true, note: args.note }))
+    },
+  })
+
+  tool({
+    name: 'acfun_claim_revise',
+    description: '改写一条被打脸的判断（落差之后重写）。改写过会回到"猜的"，要重新检验才算数。',
+    parameters: {
+      id: { type: 'string', description: '判断编号或原文片段' },
+      text: { type: 'string', description: '改写后的判断' },
+      why: { type: 'string', description: '为什么改（一句话）' },
+    },
+    async execute(args) {
+      return safe(reviseClaim({ id: args.id, text: args.text, why: args.why }))
+    },
+  })
+
+  tool({
+    name: 'acfun_growth_compress',
+    description: `判断账本超 ${CLAIM_LIMIT} 条时用：只留站住的 + 最近几条还没验的，其余丢掉。`
+      + 'stance（立场）不会被清掉。',
+    parameters: {
+      keepGuesses: { type: 'number', description: '保留几条还没检验的（默认 10）' },
+    },
+    async execute(args) {
+      return safe(compactGrowth({ keepGuesses: num(args.keepGuesses) || 10 }))
+    },
+  })
+
+  tool({
+    name: 'acfun_growth_status',
+    description: '看成长的原始统计（阶段、各档判断数、上限），不含账本正文。',
+    parameters: {},
+    async execute() {
+      return safe({
+        ok: true,
+        stage: readGrowth().stage,
+        solid: stances().length,
+        stanceLimit: STANCE_LIMIT,
+        claimLimit: CLAIM_LIMIT,
+        solidThreshold: SOLID_THRESHOLD,
+      })
+    },
+  })
+
   tool({
     name: 'acfun_run',
     description: '**立刻跑一轮**（不等窗口）：起一个 headless 会话，把章程和候选清单交给它去刷、写日报。',
@@ -925,6 +1165,36 @@ export function apply(ctx) {
       const day = String(url.searchParams.get('day') || dayKey())
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json(res, 400, { ok: false, error: 'day 格式应为 YYYY-MM-DD' })
       return json(res, 200, { ok: true, day, path: reportPath(day), text: readReport(day) })
+    }
+
+    if (p === '/growth' && method === 'GET') {
+      const g = readGrowth()
+      return json(res, 200, {
+        ok: true,
+        brief: growthBrief(),
+        stage: g.stage,
+        claims: g.claims.length,
+        stances: stances().map((c) => ({ id: c.id, text: c.text, held: c.held })),
+        solidThreshold: SOLID_THRESHOLD,
+        claimLimit: CLAIM_LIMIT,
+      })
+    }
+
+    if (p === '/browser' && method === 'GET') {
+      return json(res, 200, { ok: true, ...browserAvailable() })
+    }
+
+    if (p === '/memory' && method === 'GET') {
+      const text = readMemory()
+      const chars = charCount(text)
+      return json(res, 200, {
+        ok: true,
+        text,
+        chars,
+        limit: MEMORY_LIMIT,
+        over: chars > MEMORY_LIMIT,
+        path: join(homeDir(), 'memory.md'),
+      })
     }
 
     if (p === '/log' && method === 'GET') {
