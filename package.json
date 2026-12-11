@@ -1,6 +1,6 @@
 {
   "name": "dsh-acfun-scroll",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "DSH 插件：每天替你在 A站（AcFun）刷一轮 —— 看榜单、读简介和评论，挑出值得的写成日报，特别值得的 @ 你。",
   "type": "module",
