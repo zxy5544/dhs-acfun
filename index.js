@@ -27,12 +27,15 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
 import {
-  createClient, rank, search, videoInfo, comments, userInfo, enrich,
+  createClient, rank, rankMany, search, videoInfo, comments, userInfo, enrich,
+  postComment, verifyComment,
   CHANNELS, RANK_PERIODS, SEARCH_SORTS,
 } from './lib/acfun.mjs'
 import { pick, outline, DEFAULT_KEYWORDS } from './lib/pick.mjs'
 import { createQrLogin, looksLoggedIn } from './lib/acfunqr.mjs'
 import { inspectVideoPage, browserAvailable } from './lib/browser.mjs'
+import { summarizePulse } from './lib/pulse.mjs'
+import { checkGate, sendComment, commentBudget, checkRemoteDuplicate, myNameFromCookie, COMMENT_LIMITS } from './lib/comment.mjs'
 import {
   growthBrief, addClaim, checkClaim, reviseClaim, compactGrowth,
   stances, readGrowth, SOLID_THRESHOLD, STANCE_LIMIT, CLAIM_LIMIT,
@@ -42,6 +45,7 @@ import {
   dayKey, inWindow, readSeen, markSeen, seenToday, countPickedToday,
   readReport, writeReport, reportPath, listReports, readState, bumpState,
   MEMORY_LIMIT, charCount, readMemory, appendMemory, writeMemory,
+  commentsToday, postedTo, recentComments,
 } from './lib/store.mjs'
 
 export const name = 'acfun-scroll'
@@ -137,10 +141,25 @@ async function gather(c) {
   const wantSearch = c.source === 'search' || c.source === 'both'
 
   if (wantRank) {
+    // v0.3.0：可以一次看多个分区。空数组 ⇒ 用 channelId 那一个（兼容旧配置）
+    const ids = (Array.isArray(c.channelIds) && c.channelIds.length)
+      ? c.channelIds
+      : [num(c.channelId)]
     try {
-      const r = await rank(client, { channelId: num(c.channelId), period: c.rankPeriod })
+      const r = await rankMany(client, { channelIds: ids, period: c.rankPeriod })
       all.push(...r.list)
-      notes.push(`榜单「${CHANNELS[num(c.channelId)] || c.channelId}」${RANK_PERIODS[r.period] || r.period}：${r.list.length} 条（这个榜单每频道固定 10 条）`)
+      const okOnes = r.channels.filter((x) => x.ok)
+      const badOnes = r.channels.filter((x) => !x.ok)
+      notes.push(
+        `榜单 ${okOnes.length} 个分区（${okOnes.map((x) => x.name).join(' / ')}）`
+        + `${RANK_PERIODS[r.period] || r.period}：${r.total} 条，去重后 ${r.list.length} 条`
+        + `（每个分区固定 10 条，翻页无效）`,
+      )
+      if (r.deduped > 0) notes.push(`有 ${r.deduped} 条在多个分区榜上重复出现，已合并`)
+      for (const b of badOnes) {
+        notes.push(`分区「${b.name}」没取到：${b.why || '未知原因'}`)
+        log(`分区榜失败（${b.name}）：${b.why || ''}`)
+      }
     } catch (e) {
       notes.push(`榜单没取到：${e?.message ?? e}`)
       log('榜单失败：' + String(e?.message ?? e))
@@ -204,6 +223,34 @@ async function gather(c) {
   return { candidates: picked, dropped, notes, stats: client.stats(), gathered: all.length, enrichInfo }
 }
 
+/* ─────────────────────────── 日报里挑过哪些 ─────────────────────────── */
+
+/**
+ * 今天日报里挑过的 ac 号（`### ac<号>` 那种标题行）。
+ * 这是"它到底看过哪些"的唯一事实来源 —— 发评论的第六道闸就靠它，
+ * 所以**别用内存里的候选清单代替它**：日报才是它真正写下来的东西。
+ */
+function pickedAcsToday() {
+  const text = readReport(dayKey())
+  if (!text) return []
+  return [...new Set((text.match(/^###\s+ac(\d+)/gm) || [])
+    .map((m) => (/\d+/.exec(m) || [''])[0])
+    .filter(Boolean))]
+}
+
+/**
+ * 这一轮发了几条。
+ *
+ * ⚠️ 宿主半端没有"轮次"这个概念（每个工具调用是独立的），
+ *    所以用**时间窗**近似：这一轮开始的时间（dutyStartedAt）之后发出的才算。
+ *    手动单条调用（acfun_comment 在会话里被直接调）时 dutyStartedAt 是 0，
+ *    那就退回"最近 10 分钟内发出的"——足够挡住连点两下，也不会误伤下一轮。
+ */
+function roundSentCount() {
+  const since = dutyStartedAt > 0 ? dutyStartedAt : Date.now() - 10 * 60_000
+  return commentsToday().filter((x) => num(x.at) >= since).length
+}
+
 /* ─────────────────────────── 给模型看的这一轮提示词 ─────────────────────────── */
 
 function charterText() {
@@ -215,6 +262,8 @@ function promptFor(c, g) {
   const want = Math.max(1, Math.min(num(c.pickPerRound) || 3, 10))
   const memory = readMemory()
   const memChars = charCount(memory)
+  const rankIds = (Array.isArray(c.channelIds) && c.channelIds.length) ? c.channelIds : [num(c.channelId)]
+  const budget = commentBudget(c)
   return [
     charterText(),
     '',
@@ -226,6 +275,13 @@ function promptFor(c, g) {
     `- 日报：${reportPath()}（用 acfun_duty_report 追加，不要自己写文件）`,
     `- 判重表：${f.seen}（用 acfun_duty_seen 记，不要自己写）`,
     `- 记忆：${memory ? `${memChars} 字，全文在下面` : '（空的，这是第一天）'}`,
+    `- 榜单分区：${rankIds.map((id) => CHANNELS[id] || id).join(' / ')}（${rankIds.length} 个）`,
+    c.autoComment
+      ? `- 自动评论：**开着** · 这一轮最多 ${num(c.commentPerRound)} 条 · 今天还剩 ${budget.left}/${budget.perDay} 条`
+        + ` · 要 @ ${c.mentionName || '（没填，发不出去）'} · 长度档 ${c.commentLength || 'medium'}`
+        + `（≤${COMMENT_LIMITS[String(c.commentLength || 'medium')] ?? 40} 字）`
+        + ' —— **写完日报再发**，发之前可以先用 dryRun 试闸'
+      : '- 自动评论：关着（这一轮不许发评论）',
     c.ownerName ? `- 使用者在这边叫：${c.ownerName}` : '',
     c.personaPrompt ? `\n## 使用者要你怎么说话\n${String(c.personaPrompt).slice(0, 4000)}` : '',
     '',
@@ -255,6 +311,8 @@ function promptFor(c, g) {
     '',
     '## 现在开始',
     '从上面的候选里挑，真的去看一眼（acfun_video / acfun_comments），然后写日报。',
+    '拿不准的那两三条，用 **acfun_pulse** 看弹幕热度曲线（哪几秒最热闹、观众反复在说什么），'
+      + '比读一串散弹幕省事，也比只看互动数准。',
     '看完的记进判重表。',
     `最后**更新记忆**：用 acfun_memory_append 把"今天值得长期记住的东西"添进去`
       + `（使用者的口味变化、反复出现的 UP、踩过的坑、挑中/挑错的教训）；`
@@ -266,7 +324,7 @@ function promptFor(c, g) {
     '1. **表态**：这一轮先下 1–2 条判断（acfun_claim_add），说清"我以为什么、凭什么"。'
       + '比如「我以为这个 UP 的搬运不值得挑，因为他上次那条就是搬的」。'
       + '判断里带上依据（basis），并尽量带上 ac 号。',
-    '2. **撞上**：去看（acfun_video / acfun_comments / acfun_danmaku）。'
+    '2. **撞上**：去看（acfun_video / acfun_comments / acfun_pulse）。'
       + '如果你之前的某条判断跟今天看到的东西对上了 —— **就去检验它**：'
       + `acfun_claim_check 传编号、held=true（站住）或 false（被打脸），并写清后来发生了什么。`
       + `一条判断要被检验 ≥${SOLID_THRESHOLD} 次才"固化"成立场。`,
@@ -629,12 +687,38 @@ export function apply(ctx) {
 
   tool({
     name: 'acfun_rank',
-    description: '看 A站 榜单。channelId 见设置页的分区（0 = 综合榜）；period 只支持 DAY / THREE_DAYS / WEEK。',
+    description: '看 A站 榜单。channelId 见设置页的分区（0 = 综合榜）；period 只支持 DAY / THREE_DAYS / WEEK。'
+      + '传 channelIds 可以**一次看多个分区**（每个分区固定 10 条、翻页无效，所以多打几个分区是唯一能扩候选的办法）。',
     parameters: {
       channelId: { type: 'number', description: '频道 id，默认 0（综合榜）' },
+      channelIds: {
+        type: 'array',
+        description: '一次看多个分区（给这个就忽略 channelId），最多 12 个',
+        items: { type: 'number' },
+      },
       period: { type: 'string', description: 'DAY（默认）/ THREE_DAYS / WEEK' },
     },
     async execute(args) {
+      const many = Array.isArray(args.channelIds) && args.channelIds.length > 0
+      const shape = (v) => ({
+        ac: v.ac, title: v.title, up: v.up, view: v.view, like: v.like,
+        banana: v.banana, comment: v.comment, danmaku: v.danmaku,
+        durationSec: v.durationSec, tags: v.tags, desc: v.desc.slice(0, 200), url: v.url,
+        ...(v.channelFrom !== undefined ? { from: CHANNELS[v.channelFrom] || String(v.channelFrom) } : {}),
+      })
+      if (many) {
+        const r = await rankMany(acfun(), { channelIds: args.channelIds, period: String(args.period || 'DAY') })
+        return safe({
+          ok: true,
+          channels: r.channels,
+          period: RANK_PERIODS[r.period],
+          count: r.list.length,
+          total: r.total,
+          deduped: r.deduped,
+          note: `每个分区固定 10 条、翻页无效（实测过）；这次打了 ${r.channels.length} 个分区，合并后 ${r.list.length} 条`,
+          list: r.list.map(shape),
+        })
+      }
       const r = await rank(acfun(), {
         channelId: num(args.channelId),
         period: String(args.period || 'DAY'),
@@ -645,11 +729,7 @@ export function apply(ctx) {
         period: RANK_PERIODS[r.period],
         count: r.list.length,
         note: r.note,
-        list: r.list.map((v) => ({
-          ac: v.ac, title: v.title, up: v.up, view: v.view, like: v.like,
-          banana: v.banana, comment: v.comment, danmaku: v.danmaku,
-          durationSec: v.durationSec, tags: v.tags, desc: v.desc.slice(0, 200), url: v.url,
-        })),
+        list: r.list.map(shape),
       })
     },
   })
@@ -834,6 +914,69 @@ export function apply(ctx) {
   /* ── 用浏览器看页面（弹幕 / 字幕 / 画面） ── */
 
   tool({
+    name: 'acfun_pulse',
+    description: '用浏览器打开 A站 视频页，把**弹幕的时间戳**算成一条热度曲线：'
+      + '哪几秒/哪几分钟最热闹（带占比）、哪几段冷场、观众反复在说哪几个词（带第一次出现的时间）。'
+      + '比一串散弹幕更能说明"这条到底戳没戳到人" —— 判断值不值得看时优先用它。'
+      + '⚠️ 每次要起一个 headless 浏览器、约 10–15 秒，别对每条候选都调。'
+      + '⚠️ 曲线只统计页面上已加载的弹幕，不是全站弹幕密度；冷场 ≠ 视频无聊。',
+    parameters: {
+      ac: { type: 'number', description: 'ac 号' },
+      bucketSec: { type: 'number', description: '每格多少秒，默认 30' },
+      topPeaks: { type: 'number', description: '给几个最热闹的段落，默认 4' },
+      minGapSec: { type: 'number', description: '连续多少秒没弹幕算冷场，默认 90' },
+      terms: { type: 'number', description: '给几个高频词，默认 8' },
+      includeCurve: { type: 'boolean', description: '是否返回逐格原始计数（默认不返回，省地方）' },
+    },
+    async execute(args) {
+      const ac = num(args.ac)
+      if (!ac) throw new Error('需要 ac 号')
+      // 先问详情接口要两个数：总弹幕数（算覆盖率）和时长（曲线分桶的基准）
+      // 两个都可能失败 —— 失败了也要能出曲线，只是会说清"这两个数没拿到"
+      let knownTotal = 0
+      let apiDuration = 0
+      try {
+        const d = await videoInfo(acfun(), ac)
+        knownTotal = num(d.danmaku)
+        apiDuration = num(d.durationSec)
+      } catch (e) {
+        log(`acfun_pulse 取详情失败（不影响读弹幕）：${String(e?.message ?? e)}`)
+      }
+
+      const r = await inspectVideoPage(ac, {
+        wantScreenshot: false,
+        log: (m) => log(m),
+      })
+      if (!r.ok) return safe({ ok: false, ac, error: r.error, title: r.title || '' })
+      const pulse = summarizePulse(r.danmaku, {
+        // 播放器报的时长最准；报不出来才退回详情接口的
+        durationSec: r.durationSec || apiDuration || 0,
+        bucketSec: num(args.bucketSec) || 30,
+        topPeaks: num(args.topPeaks) || 4,
+        minGapSec: num(args.minGapSec) || 90,
+        terms: num(args.terms) || 8,
+        includeCurve: Boolean(args.includeCurve),
+        knownTotal,
+      })
+      return safe({
+        ok: pulse.ok,
+        ac,
+        title: r.title,
+        elapsedMs: r.elapsedMs,
+        subtitle: r.subtitle ? '（有字幕，可以用 acfun_danmaku 读）' : '',
+        ...pulse,
+        hint: pulse.ok
+          ? '拿这条曲线去跟日报里"为什么值得"对照：峰值在哪儿、观众在聊什么。'
+            + '引用时要说清是**弹幕**，不是视频内容。'
+            + (pulse.coverage?.percent !== null && pulse.coverage?.percent < 80
+              ? '⚠️ 覆盖率不高，别把峰值当成全片峰值。'
+              : '')
+          : '',
+      })
+    },
+  })
+
+  tool({
     name: 'acfun_danmaku',
     description: '用浏览器打开 A站 视频页，读**弹幕**（带时间戳）和字幕。'
       + 'A站 的弹幕没有可用的公开接口（实测一直报参数错），只能从页面上读。'
@@ -891,6 +1034,81 @@ export function apply(ctx) {
         imageBytes: r.screenshot ? Math.round(r.screenshot.length * 0.75) : 0,
         screenshot: r.screenshot,
         note: '这是页面截图（base64 PNG）。想读文字用 acfun_danmaku。',
+      })
+    },
+  })
+
+  /* ── 发评论（唯一的写操作，七道闸） ── */
+
+  tool({
+    name: 'acfun_comment',
+    description: '在 A站 视频下发一条评论并 @ 使用者（**唯一的写操作**）。'
+      + '七道闸按顺序全过才发：总开关开着 / 有登录态 / 填了 @ 谁 / 这一轮没发满 / 今天没发满 / '
+      + '这条在今天的日报里 / 这个视频从没发过。任何一项说不清就不发，并告诉你卡在哪一道。'
+      + '发完会去评论列表复核，但**"没看到"不等于"没发出去"**（可能还在审核）—— 别写"已确认发出"。',
+    parameters: {
+      ac: { type: 'number', description: 'ac 号（必须在今天的日报里挑过）' },
+      text: { type: 'string', description: '评论正文（不要自己写 @，宿主会拼）' },
+      dryRun: { type: 'boolean', description: 'true = 只过闸看会不会被挡，不真发（推荐先跑一次）' },
+    },
+    async execute(args) {
+      const c = cfg()
+      const ac = num(args.ac)
+      const text = String(args.text || '').trim()
+      if (!ac) throw new Error('需要 ac 号')
+      if (!text) throw new Error('评论正文不能为空')
+      const pickedToday = pickedAcsToday()
+      const sentThisRound = commentsToday().length ? roundSentCount() : 0
+
+      if (args.dryRun) {
+        const g = checkGate({ cfg: c, ac, text, pickedToday, sentThisRound })
+        return safe({ ok: true, dryRun: true, wouldSend: g.ok, gate: g.gate, why: g.why || '', text: g.text || '', chars: g.chars ?? 0 })
+      }
+
+      const r = await sendComment({
+        client: acfun(),
+        cfg: c,
+        ac,
+        text,
+        pickedToday,
+        sentThisRound,
+        send: (id, body) => postComment(acfun(), { ac: id, text: body }),
+        verify: (id, body) => verifyComment(acfun(), { ac: id, text: body }),
+        // 线上查重：台账可能漏记，所以发之前再问一次"我到底在不在这个视频下说过话"
+        checkRemote: () => checkRemoteDuplicate({
+          fetchComments: (id) => comments(acfun(), { ac: id, page: 1, pageSize: 50, sortType: 1 }),
+          ac,
+          me: myNameFromCookie(c.cookie),
+        }),
+      })
+      if (r.ok) log(`评论已发出：ac${ac}（${r.chars} 字，复核 ${r.verified ? '看到了' : '没看到'}）`)
+      else log(`评论被挡：ac${ac} · ${r.gate} · ${r.why}`)
+      return safe({ ...r, budget: commentBudget(c) })
+    },
+  })
+
+  tool({
+    name: 'acfun_comment_status',
+    description: '看评论额度与台账：今天还能发几条、发过哪几条、被闸挡掉的是为什么。'
+      + '发评论之前先看一眼，别撞额度。',
+    parameters: {},
+    async execute() {
+      const c = cfg()
+      return safe({
+        ok: true,
+        enabled: Boolean(c.autoComment),
+        loggedIn: looksLoggedIn(c.cookie),
+        mentionName: String(c.mentionName || ''),
+        commentLength: String(c.commentLength || 'medium'),
+        lengthLimit: COMMENT_LIMITS[String(c.commentLength || 'medium')] ?? COMMENT_LIMITS.medium,
+        perRound: num(c.commentPerRound),
+        budget: commentBudget(c),
+        sentToday: commentsToday().map((x) => ({ ac: x.ac, chars: x.len, at: x.at })),
+        recent: recentComments(10).map((x) => ({
+          day: x.day, ac: x.ac, state: x.state, chars: x.len,
+          text: String(x.text || '').slice(0, 80), why: x.why || '',
+        })),
+        note: '「被挡」的也会记一笔 —— 那是它想发但被闸拦住的证据，不是发失败的评论。',
       })
     },
   })
@@ -1127,6 +1345,7 @@ export function apply(ctx) {
       return json(res, 200, {
         ok: true, config: cfg(), defaults: DEFAULTS,
         channels: CHANNELS, sorts: SEARCH_SORTS, periods: RANK_PERIODS,
+        commentLimits: COMMENT_LIMITS,
       })
     }
 
@@ -1177,6 +1396,31 @@ export function apply(ctx) {
         stances: stances().map((c) => ({ id: c.id, text: c.text, held: c.held })),
         solidThreshold: SOLID_THRESHOLD,
         claimLimit: CLAIM_LIMIT,
+      })
+    }
+
+    /**
+     * 评论额度与台账（设置页「互动」页签用）。
+     * ⚠️ 这里回的是**台账**，不是"我保证发成功过"—— `state` 分 posted / blocked / failed，
+     *    blocked 是"想发但被闸拦住"，和发失败是两件事。
+     */
+    if (p === '/comments' && method === 'GET') {
+      const c = cfg()
+      return json(res, 200, {
+        ok: true,
+        enabled: Boolean(c.autoComment),
+        loggedIn: looksLoggedIn(c.cookie),
+        mentionName: String(c.mentionName || ''),
+        commentLength: String(c.commentLength || 'medium'),
+        lengthLimit: COMMENT_LIMITS[String(c.commentLength || 'medium')] ?? COMMENT_LIMITS.medium,
+        perRound: num(c.commentPerRound),
+        budget: commentBudget(c),
+        sentToday: commentsToday().map((x) => ({ ac: x.ac, chars: x.len, at: x.at })),
+        recent: recentComments(20).map((x) => ({
+          day: x.day, ac: x.ac, state: x.state, chars: x.len,
+          text: String(x.text || '').slice(0, 120), why: x.why || '',
+        })),
+        path: files().comments,
       })
     }
 
