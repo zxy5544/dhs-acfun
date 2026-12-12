@@ -225,6 +225,20 @@ window.__ModuleLoader__.load({
   background:var(--dsw-alias-bg-code,rgba(128,128,128,.15));}
 [data-af-pill][data-on]{background:rgba(34,197,94,.18);color:#16a34a;}
 [data-af-pill][data-off]{background:rgba(148,163,184,.2);color:#64748b;}
+[data-af-chs]{display:flex;flex-wrap:wrap;gap:6px;}
+[data-af-ch]{display:flex;align-items:center;gap:5px;font-size:12px;padding:3px 9px;border-radius:999px;
+  cursor:pointer;user-select:none;border:1px solid var(--dsw-alias-border,rgba(128,128,128,.3));
+  background:var(--dsw-alias-bg-elevated,transparent);}
+[data-af-ch][data-on]{border-color:#3b82f6;background:rgba(59,130,246,.12);}
+[data-af-ch] input{width:12px;height:12px;margin:0;accent-color:#3b82f6;}
+[data-af-tbl]{width:100%;border-collapse:collapse;font-size:11px;line-height:1.5;}
+[data-af-tbl] th{text-align:left;font-weight:600;color:var(--dsw-alias-label-tertiary,#9aa0a6);
+  padding:3px 6px;border-bottom:1px solid var(--dsw-alias-border,rgba(128,128,128,.25));}
+[data-af-tbl] td{padding:3px 6px;border-bottom:1px solid var(--dsw-alias-border,rgba(128,128,128,.12));
+  vertical-align:top;word-break:break-word;}
+[data-af-tbl] td[data-st="blocked"]{color:#d97706;}
+[data-af-tbl] td[data-st="failed"]{color:#dc2626;}
+[data-af-tbl] td[data-st="posted"]{color:#16a34a;}
 `
 
     function Switch({ on, onClick, disabled, label }) {
@@ -255,6 +269,8 @@ window.__ModuleLoader__.load({
       const [memoryText, setMemoryText] = React.useState('')
       const [memoryMeta, setMemoryMeta] = React.useState(null)
       const [growth, setGrowth] = React.useState(null)
+      const [commentMeta, setCommentMeta] = React.useState(null)
+      const [browserInfo, setBrowserInfo] = React.useState(null)
       const [busy, setBusy] = React.useState('')
       const [msg, setMsg] = React.useState(null)
       const [tab, setTab] = React.useState('daily')
@@ -271,6 +287,8 @@ window.__ModuleLoader__.load({
       }, [])
 
       React.useEffect(() => { load() }, [load])
+      // 互动页签打开时顺手读一次额度与台账（不然开关一开就看不到今天还剩几条）
+      React.useEffect(() => { if (tab === 'interact') loadComments() }, [tab])
       React.useEffect(() => {
         const t = setInterval(async () => {
           try { setSt(await jget('/status')) } catch { /* 忽略 */ }
@@ -352,6 +370,16 @@ window.__ModuleLoader__.load({
       const loadGrowth = async () => {
         try { setGrowth(await jget('/growth')) }
         catch (e) { setGrowth({ ok: false, brief: '读不到：' + e.message }) }
+      }
+
+      const loadComments = async () => {
+        try { setCommentMeta(await jget('/comments')) }
+        catch (e) { setCommentMeta({ ok: false, error: '读不到：' + e.message, budget: {}, recent: [] }) }
+      }
+
+      const checkBrowser = async () => {
+        try { setBrowserInfo(await jget('/browser')) }
+        catch (e) { setBrowserInfo({ available: false, error: e.message }) }
       }
 
       const loadReport = async (day) => {
@@ -482,20 +510,52 @@ window.__ModuleLoader__.load({
               h('option', { value: 'both' }, '榜单 + 关键词'),
               h('option', { value: 'rank' }, '只看榜单'),
               h('option', { value: 'search' }, '只搜关键词'))),
-          (cfg.source === 'rank' || cfg.source === 'both') ? h(Row, null,
-            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '榜单'),
-            h('select', {
-              'data-af-in': '', style: { width: 190 },
-              value: String(cfg.channelId ?? 0),
-              onChange: (e) => patch('channelId', Number(e.target.value)),
-            }, ...Object.entries(meta.channels).map(([id, name]) =>
-              h('option', { key: id, value: id }, name))),
-            h('select', {
-              'data-af-in': '', style: { width: 100 },
-              value: cfg.rankPeriod || 'DAY',
-              onChange: (e) => patch('rankPeriod', e.target.value),
-            }, ...Object.entries(meta.periods).map(([id, name]) =>
-              h('option', { key: id, value: id }, name)))) : null,
+          (cfg.source === 'rank' || cfg.source === 'both') ? h('div', { 'data-af-sec': '' },
+            h(Row, null,
+              h('span', { 'data-af-grow': '', 'data-af-label': '' }, '榜单周期'),
+              h('select', {
+                'data-af-in': '', style: { width: 110 },
+                value: cfg.rankPeriod || 'DAY',
+                onChange: (e) => patch('rankPeriod', e.target.value),
+              }, ...Object.entries(meta.periods).map(([id, name]) =>
+                h('option', { key: id, value: id }, name)))),
+            h('div', { 'data-af-h': '' }, '看哪几个分区（可多选）'),
+            // 多选分区：A站 榜单每个频道固定 10 条、翻页无效，多打几个区是唯一能扩候选的办法
+            h('div', { 'data-af-chs': '' },
+              ...Object.entries(meta.channels).map(([id, name]) => {
+                const on = (cfg.channelIds || []).map(String).includes(String(id))
+                  || (!(cfg.channelIds || []).length && String(cfg.channelId ?? 0) === String(id))
+                return h('label', {
+                  key: id,
+                  'data-af-ch': '',
+                  'data-on': on ? '' : undefined,
+                  title: name,
+                },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: on,
+                    onChange: () => {
+                      // 空数组 = 用 channelId 那一个；一勾就从"那一个"展开成显式列表
+                      const cur = (cfg.channelIds || []).length
+                        ? (cfg.channelIds || []).map(Number)
+                        : [Number(cfg.channelId ?? 0)]
+                      const next = cur.includes(Number(id))
+                        ? cur.filter((x) => x !== Number(id))
+                        : [...cur, Number(id)].slice(0, 12)
+                      patch('channelIds', next)
+                    },
+                  }),
+                  h('span', null, name),
+                )
+              })),
+            h('div', { 'data-af-note': '' },
+              `已选 ${((cfg.channelIds || []).length || 1)} 个分区 —— 每个分区固定 10 条，`
+              + '所以选 N 个分区大约能拿到 N×10 条候选（重复的会合并）。'
+              + '一个都不选 = 只用「综合榜」。'),
+            h('div', { 'data-af-note': '' },
+              'A站 的榜单翻页参数实测无效（第 1/2/3 页是同一批 10 条），'
+              + '所以想要更多候选：多选几个分区，或者多填几个关键词 —— 搜索是能翻页的。'),
+          ) : null,
           (cfg.source === 'search' || cfg.source === 'both') ? h(Row, null,
             h('span', { 'data-af-grow': '', 'data-af-label': '' }, '搜索排序'),
             h('select', {
@@ -575,10 +635,21 @@ window.__ModuleLoader__.load({
             h(Row, null,
               h('span', { 'data-af-grow': '', 'data-af-label': '' }, '每轮最多发几条'),
               h('input', {
-                'data-af-in': '', 'data-num': '', type: 'number', min: 1, max: 5,
+                'data-af-in': '', 'data-num': '', type: 'number', min: 0, max: 5,
                 value: String(cfg.commentPerRound ?? 1),
-                onChange: (e) => patch('commentPerRound', Math.max(1, Math.min(Number(e.target.value) || 1, 5))),
+                onChange: (e) => patch('commentPerRound', Math.max(0, Math.min(Number(e.target.value) || 0, 5))),
               })),
+            h(Row, null,
+              h('span', { 'data-af-grow': '', 'data-af-label': '' }, '每天最多发几条'),
+              h('input', {
+                'data-af-in': '', 'data-num': '', type: 'number', min: 0, max: 20,
+                value: String(cfg.commentPerDay ?? 3),
+                onChange: (e) => patch('commentPerDay', Math.max(0, Math.min(Number(e.target.value) || 0, 20))),
+              }),
+              commentMeta ? h('span', {
+                'data-af-note': '',
+                'data-bad': commentMeta.budget?.left === 0 ? '' : undefined,
+              }, `今天还剩 ${commentMeta.budget?.left ?? '?'} 条`) : null),
             h(Row, null,
               h('span', { 'data-af-grow': '', 'data-af-label': '' }, '要 @ 谁（A站 昵称，写进评论正文）'),
               h('input', {
@@ -597,8 +668,36 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'short' }, '短（≤15 字）'),
                 h('option', { value: 'medium' }, '中（≤40 字）'),
                 h('option', { value: 'long' }, '长（≤100 字）'))),
+            h('div', { 'data-af-note': '' },
+              '七道闸全过才发：开关开着 / 有登录态 / 填了 @ 谁 / 这轮没发满 / 今天没发满 / '
+              + '这条在今天的日报里 / 这个视频从没发过。任何一项说不清就不发。'),
             h('div', { 'data-af-note': '', 'data-warn': '' },
-              '⚠️ 发评论这条路径在本机**没有实测成功过**（开发时没有账号），第一次真发请你自己盯着看一眼。'),
+              '⚠️ 发评论这条 REST 路径**没有在本机实测成功过**（开发时没有能用的登录态，'
+              + '未登录时接口稳定回 401 user not login）。路径和 form 编码是对的，'
+              + '但第一次真发请你自己盯着看一眼 —— 发完它会去评论列表复核，看不到就说看不到。'),
+            h(Row, null,
+              h('button', { 'data-af-btn': '', type: 'button', onClick: loadComments },
+                commentMeta ? '刷新台账' : '看评论台账')),
+            commentMeta ? h('div', { 'data-af-sec': '', style: { gap: 6 } },
+              h('div', { 'data-af-note': '' },
+                `今天发了 ${commentMeta.sentToday?.length ?? 0} 条 · 上限 ${commentMeta.budget?.perDay ?? 0} 条`
+                + ` · 每轮上限 ${commentMeta.perRound ?? 0} 条`),
+              (commentMeta.recent?.length)
+                ? h('table', { 'data-af-tbl': '' },
+                  h('thead', null, h('tr', null,
+                    h('th', null, '日期'), h('th', null, '视频'), h('th', null, '状态'),
+                    h('th', null, '字数'), h('th', null, '内容 / 原因'))),
+                  h('tbody', null, ...commentMeta.recent.map((x, i) => h('tr', { key: i },
+                    h('td', null, x.day || ''),
+                    h('td', null, 'ac' + x.ac),
+                    h('td', { 'data-st': x.state }, x.state === 'posted' ? '已发' : x.state === 'blocked' ? '被挡' : '失败'),
+                    h('td', null, String(x.chars ?? '')),
+                    h('td', null, x.state === 'posted' ? (x.text || '') : (x.why || x.text || '')),
+                  ))))
+                : h('div', { 'data-af-note': '' }, '还没有评论记录。'),
+              h('div', { 'data-af-note': '' },
+                '「被挡」不是发失败 —— 那是它想发、但被上面某道闸拦住了（原因写在最后一列）。'),
+            ) : null,
           ) : null,
 
           // ⭐ 扫码登录面板（三步握手放在宿主侧；这里只画图 + 一次挂一个长轮询）
@@ -712,6 +811,23 @@ window.__ModuleLoader__.load({
           report ? h('div', { 'data-af-note': '' }, `日报：${reportDay || '今天'}`) : null,
           report ? h('pre', { 'data-af-pre': '' }, report) : null,
           logText ? h('pre', { 'data-af-pre': '' }, logText) : null,
+          h('div', { 'data-af-h': '' }, '它怎么"看见"视频'),
+          h('div', { 'data-af-note': '' },
+            'A站 没有公开的字幕/弹幕接口，所以它用 headless 浏览器打开视频页，从页面上读。'
+            + '读到的弹幕会先算成一条**热度曲线**：哪几秒最热闹（带占比）、哪几段没人说话、'
+            + '观众反复在说哪几个词 —— 比一串散弹幕更能看出"这条戳没戳到人"。'
+            + '想读原话再让它去看弹幕原文。'),
+          h('div', { 'data-af-note': '', 'data-warn': '' },
+            '⚠️ 页面上只加载得出一部分弹幕（实测有的视频只到 27%），'
+            + '所以曲线会明说"加载了几条 / 总共几条"。覆盖率高才值得当结论用。'
+            + '需要机器上有 Chrome 或 Edge。'),
+          h(Row, null,
+            h('button', { 'data-af-btn': '', type: 'button', onClick: checkBrowser },
+              browserInfo ? '重新检查' : '检查浏览器'),
+            browserInfo ? h('span', {
+              'data-af-note': '',
+              'data-bad': browserInfo.available ? undefined : '',
+            }, browserInfo.available ? `找到：${browserInfo.path}` : '没找到 Chrome / Edge') : null),
           h('div', { 'data-af-note': '', 'data-warn': '' },
             '⚠️ A站 没有公开的字幕/弹幕接口 —— 插件用 headless 浏览器打开视频页来读弹幕、截图。'
             + '所以机器上要有 Chrome 或 Edge。'),
