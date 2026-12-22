@@ -32,6 +32,7 @@
 | `acfun_claim_check` | 检验判断：后来发生了什么，站住了还是被打脸 |
 | `acfun_claim_revise` | 改写被打脸的判断 |
 | `acfun_growth_compress` / `acfun_growth_status` | 收拾账本 / 看统计 |
+| `acfun_recap` | **回顾**：最近几天的日报汇总（挑了几条、哪个 UP 最多、哪个频道最常出现） |
 
 ## 一·五、思考与成长（这是重点，别只是"挑三条写日报"）
 
