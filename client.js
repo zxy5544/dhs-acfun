@@ -271,6 +271,10 @@ window.__ModuleLoader__.load({
       const [growth, setGrowth] = React.useState(null)
       const [commentMeta, setCommentMeta] = React.useState(null)
       const [browserInfo, setBrowserInfo] = React.useState(null)
+      const [recap, setRecap] = React.useState(null)
+      const [recapDays, setRecapDays] = React.useState(7)
+      const [posterPath, setPosterPath] = React.useState('')
+      const [posterDay, setPosterDay] = React.useState('')
       const [busy, setBusy] = React.useState('')
       const [msg, setMsg] = React.useState(null)
       const [tab, setTab] = React.useState('daily')
@@ -289,6 +293,8 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { load() }, [load])
       // 互动页签打开时顺手读一次额度与台账（不然开关一开就看不到今天还剩几条）
       React.useEffect(() => { if (tab === 'interact') loadComments() }, [tab])
+      // 回顾页签打开时顺手读一次（纯本地，不花网络）
+      React.useEffect(() => { if (tab === 'recap') loadRecap() }, [tab])
       React.useEffect(() => {
         const t = setInterval(async () => {
           try { setSt(await jget('/status')) } catch { /* 忽略 */ }
@@ -372,6 +378,25 @@ window.__ModuleLoader__.load({
         catch (e) { setGrowth({ ok: false, brief: '读不到：' + e.message }) }
       }
 
+      const loadRecap = async (days = recapDays) => {
+        try { setRecap(await jget('/recap?days=' + encodeURIComponent(days))) }
+        catch (e) { setRecap({ ok: false, error: '读不到：' + e.message }) }
+      }
+
+      const makePoster = async () => {
+        setBusy('poster')
+        setMsg(null)
+        try {
+          // 不传 day ⇒ 后端自动选最近有日报的一天（今天常是空的）
+          const r = await jpost('/poster', { picks: 3 })
+          if (!r.ok) { setMsg({ bad: true, text: r.error || '海报没生成' }); return }
+          setPosterPath(r.path)
+          setPosterDay(r.day)
+          setMsg({ text: `海报已生成：${r.day} 的 ${r.count} 条 → ${r.path}` })
+        } catch (e) { setMsg({ bad: true, text: '海报失败：' + e.message }) }
+        finally { setBusy('') }
+      }
+
       const loadComments = async () => {
         try { setCommentMeta(await jget('/comments')) }
         catch (e) { setCommentMeta({ ok: false, error: '读不到：' + e.message, budget: {}, recent: [] }) }
@@ -416,6 +441,7 @@ window.__ModuleLoader__.load({
         ['prefer', '偏好'],
         ['interact', '互动'],
         ['growth', '成长'],
+        ['recap', '回顾'],
         ['advanced', '高级'],
       ]
 
@@ -456,11 +482,19 @@ window.__ModuleLoader__.load({
               disabled: busy === 'stop', onClick: stopNow,
             }, '停掉这一轮') : null,
             h('button', { 'data-af-btn': '', type: 'button', disabled: busy === 'probe', onClick: probe },
-              busy === 'probe' ? '正在试…' : '测一下能不能连上 A站')),
+              busy === 'probe' ? '正在试…' : '测一下能不能连上 A站'),
+            h('button', { 'data-af-btn': '', 'data-primary': '', type: 'button', disabled: busy === 'poster', onClick: makePoster },
+              busy === 'poster' ? '正在画…' : '今日海报')),
           msg ? h('div', {
             'data-af-note': '',
             'data-bad': msg.bad ? '' : undefined,
           }, msg.text) : null),
+          posterPath ? h('div', { 'data-af-sec': '', style: { gap: 6, marginTop: 4 } },
+            h('img', {
+              src: API + '/poster.png?day=' + encodeURIComponent(posterDay) + '&t=' + Date.now(),
+              alt: '日报海报', style: { width: '100%', maxWidth: 460, borderRadius: 10, border: '1px solid rgba(128,128,128,.3)' },
+            }),
+            h('div', { 'data-af-note': '' }, `${posterDay} 的海报 · ${posterPath}`)) : null,
 
         // ── 页签 ────────────────────────────────────────────────
         h(Row, null, ...TABS.map(tabBtn)),
@@ -567,6 +601,25 @@ window.__ModuleLoader__.load({
           h('div', { 'data-af-note': '' },
             'A站 的榜单每个频道每个周期固定 10 条（翻页参数实测无效），'
             + '所以想要更多候选就多填几个关键词 —— 搜索是能翻页的。'),
+          h('div', { 'data-af-h': '', style: { marginTop: 6 } }, '模型挂了怎么办'),
+          h(Row, null,
+            h(Switch, {
+              on: cfg.fallbackOnFailure !== false,
+              label: '模型失败时写兜底日报',
+              onClick: () => patch('fallbackOnFailure', cfg.fallbackOnFailure === false),
+            }),
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '模型失败时写兜底日报'),
+            h('span', { 'data-af-note': '' }, '默认开 —— 余额不足等情况下也能看到东西')),
+          cfg.fallbackOnFailure !== false ? h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '兜底日报写几条'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 1, max: 10,
+              value: String(cfg.fallbackPicks ?? 3),
+              onChange: (e) => patch('fallbackPicks', Math.max(1, Math.min(Number(e.target.value) || 3, 10))),
+            })) : null,
+          h('div', { 'data-af-note': '' },
+            '兜底版只用已经抓到的候选（互动率/新鲜度/关注词排序），不调模型、不抓新数据，'
+            + '并会明写"没有模型判断"。想手动生成一份，用 acfun_fallback 工具。'),
         ) : null,
 
         // ── 偏好 ────────────────────────────────────────────────
@@ -736,6 +789,52 @@ window.__ModuleLoader__.load({
             h('div', { 'data-af-note': '' },
               '这张账本每轮都会带进它的提示词 —— 你看到的就是它下次思考时带在脑子里的东西。'),
           ) : null,
+        ) : null,
+
+        // ── 回顾 ────────────────────────────────────────────────
+        tab === 'recap' ? h('div', { 'data-af-sec': '' },
+          h('div', { 'data-af-note': '' },
+            '把最近几天的日报翻出来，算成一张回顾：这段时间挑了几条、哪个 UP 被挑中最多、'
+            + '哪个频道最常出现。只读本地日报 —— 不重新抓 A站，也不花钱。'),
+          h(Row, null,
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '最近多少天'),
+            h('input', {
+              'data-af-in': '', 'data-num': '', type: 'number', min: 1, max: 60,
+              value: String(recapDays),
+              onChange: (e) => setRecapDays(Math.max(1, Math.min(Number(e.target.value) || 7, 60))),
+            }),
+            h('button', { 'data-af-btn': '', 'data-primary': '', type: 'button', onClick: () => loadRecap(recapDays) },
+              recap ? '重新算一遍' : '算一算')),
+          recap && recap.ok ? h('div', { 'data-af-sec': '', style: { gap: 6 } },
+            h(Row, null,
+              h('span', { 'data-af-pill': '' }, `${recap.from} → ${recap.to}`),
+              h('span', { 'data-af-note': '' },
+                `${recap.days} 天里挑了 ${recap.summary?.total ?? 0} 条 · ${recap.daysWithItems} 天有日报`
+                + ` · 去重后 ${recap.summary?.uniqAcs ?? 0} 个视频`)),
+            (recap.summary?.topUps?.length)
+              ? h('div', { 'data-af-note': '' },
+                '挑得最多的 UP：' + recap.summary.topUps.slice(0, 5).map((x) => `${x.name}（${x.count}）`).join('、')) : null,
+            (recap.summary?.topChannels?.length)
+              ? h('div', { 'data-af-note': '' },
+                '最常出现的频道：' + recap.summary.topChannels.slice(0, 5).map((x) => `${x.name}（${x.count}）`).join('、')) : null,
+            (recap.items?.length)
+              ? h('table', { 'data-af-tbl': '' },
+                h('thead', null, h('tr', null,
+                  h('th', null, '日期'), h('th', null, '视频'), h('th', null, 'UP'), h('th', null, '频道'))),
+                h('tbody', null, ...recap.items.slice(0, 50).map((x, i) => h('tr', { key: i },
+                  h('td', null, x.day || ''),
+                  h('td', null, `ac${x.ac} ${x.title || ''}`),
+                  h('td', null, x.up || '—'),
+                  h('td', null, x.channel || '—'),
+                ))))
+              : h('div', { 'data-af-note': '' }, '这段时间还没有挑过视频。'),
+            h('pre', { 'data-af-pre': '' }, recap.markdown || ''),
+          ) : null,
+          recap && recap.ok === false
+            ? h('div', { 'data-af-note': '', 'data-bad': '' }, recap.error || '读不到回顾')
+            : null,
+          h('div', { 'data-af-note': '', style: { marginTop: 10 } },
+            '想把这个回顾做成图片？点页面顶部的「今日海报」—— 会自动挑最近有日报的一天生成。'),
         ) : null,
 
         // ── 高级 ────────────────────────────────────────────────
