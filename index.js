@@ -33,8 +33,12 @@ import {
 } from './lib/acfun.mjs'
 import { pick, outline, DEFAULT_KEYWORDS } from './lib/pick.mjs'
 import { createQrLogin, looksLoggedIn } from './lib/acfunqr.mjs'
-import { inspectVideoPage, browserAvailable } from './lib/browser.mjs'
+import { inspectVideoPage, browserAvailable, renderSvgToPng } from './lib/browser.mjs'
 import { summarizePulse } from './lib/pulse.mjs'
+import { parseReportItems, summarizeItems, renderRecap } from './lib/recap.mjs'
+import { renderFallbackReport } from './lib/fallback.mjs'
+import { renderPosterSvg, itemsFromReport } from './lib/poster.mjs'
+import { bootstrapGrowth, advanceGrowth, analyzeUpPattern, claimTargets } from './lib/growth-auto.mjs'
 import { checkGate, sendComment, commentBudget, checkRemoteDuplicate, myNameFromCookie, COMMENT_LIMITS } from './lib/comment.mjs'
 import {
   growthBrief, addClaim, checkClaim, reviseClaim, compactGrowth,
@@ -221,6 +225,90 @@ async function gather(c) {
   // 补完数据要重新打分（互动率这一项的分量变了）
   const { picked, dropped } = enrichInfo.enriched ? pick(all, c) : first
   return { candidates: picked, dropped, notes, stats: client.stats(), gathered: all.length, enrichInfo }
+}
+
+/* ─────────────────────────── 回顾：最近 N 天的日报 ─────────────────────────── */
+
+/**
+ * 把最近 N 天的日报翻出来，汇总成一张「回顾」。
+ *
+ * 🔴 只读本地已有的日报文本 —— 不重新抓 A站，也不花钱。
+ *    失败轮（「这一轮没写报告」）不算条目，只算「那天没挑」。
+ *    跨天重复的 ac 号照实各算一条（但 `uniqAcs` 给出去重数）。
+ *
+ * @param {number} days  最近多少天（含今天）
+ * @returns {{from:string,to:string,days:number,daysWithItems:number,items:Array,summary:object,markdown:string,missingDays:string[]}}
+ */
+function buildRecap(days = 7) {
+  const n = Math.max(1, Math.min(num(days) || 7, 60))
+  const now = new Date()
+  const list = []
+  const missing = []
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i)
+    const key = dayKey(d)
+    const text = readReport(key)
+    if (!text.trim()) { missing.push(key); continue }
+    for (const it of parseReportItems(text)) list.push({ ...it, day: key })
+  }
+  const summary = summarizeItems(list)
+  const from = dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - (n - 1)))
+  const to = dayKey(now)
+  const daysWithItems = new Set(list.map((x) => x.day)).size
+  return {
+    from, to, days: n, daysWithItems,
+    items: list,
+    summary,
+    missingDays: missing,
+    markdown: renderRecap({ from, to, days: n, daysWithItems, items: list, summary }),
+  }
+}
+
+/* ─────────────────────────── 自动成长（v0.4.3） ─────────────────────────── */
+
+/**
+ * 从已有的日报里读出按天分组的条目 —— 给自动成长做"表态 + 检验"的材料。
+ * 只读最近 N 天，不重新抓站。
+ */
+function growthDaysFromReports(limit = 30) {
+  const n = Math.max(2, Math.min(num(limit) || 30, 60))
+  const now = new Date()
+  const out = []
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const key = dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - i))
+    const text = readReport(key)
+    if (!text.trim()) continue
+    const items = parseReportItems(text)
+    if (items.length) out.push({ day: key, items })
+  }
+  return out
+}
+
+/**
+ * 每轮结束（不管模型成功失败）都跑一次自动成长：
+ *   1. 账本没有 UP 判断时，从历史日报冷启动几条（会用后段检验一次）
+ *   2. 拿今天日报里的 UP 去撞已有判断（今天又出现 ⇒ 再站住一次）
+ * 🔴 这不依赖模型 —— 模型连续挂掉时账本也能慢慢长起来。
+ */
+function autoGrowthTick() {
+  try {
+    let boot = null
+    if (!claimTargets().length) {
+      boot = bootstrapGrowth(growthDaysFromReports())
+      if (boot.created || boot.checked) {
+        log(`自动成长·冷启动：写 ${boot.created} 条判断，检验 ${boot.checked} 条（站住 ${boot.held} / 打脸 ${boot.broken}）`)
+      }
+    }
+    const todayUps = parseReportItems(readReport(dayKey())).map((x) => String(x.up || '').trim()).filter(Boolean)
+    const adv = advanceGrowth(todayUps)
+    if (adv.checked) {
+      log(`自动成长·增量：撞上 ${adv.checked} 条判断，固化 ${adv.solid} 条 → ${adv.notes.join('；')}`)
+    }
+    return { boot, adv }
+  } catch (e) {
+    log('自动成长出错（不影响这一轮）：' + String(e?.message ?? e))
+    return null
+  }
 }
 
 /* ─────────────────────────── 日报里挑过哪些 ─────────────────────────── */
@@ -540,8 +628,10 @@ async function runRound(why = 'window') {
 
   roundNotes = []
   let prompt
+  let roundGather = null   // v0.4.1：留着给"模型失败时的兜底日报"用
   try {
     const g = await gather(c)
+    roundGather = g
     roundNotes = [...g.notes]
     prompt = promptFor(c, g)
     log(`候选 ${g.candidates.length} 条（抓到 ${g.gathered}，筛掉 ${g.dropped.length}），请求 A站 ${g.stats.calls} 次`)
@@ -604,14 +694,32 @@ async function runRound(why = 'window') {
     log(`刷A站结束（${why}，code=${code}）`)
     try {
       if (!readReport(dayKey()).trim()) {
-        writeReport(
-          `# ${dayKey()} · A站日报\n\n### 这一轮没写报告\n\n`
-          + `- 原因：那一轮以 code=${code} 退出，且没有写任何内容。\n`
-          + `- 已经抓到的：${roundNotes.length ? roundNotes.join('；') : '（没有记录）'}\n`
-          + `- 详情看日志：${files().log}\n`,
-        )
+        const c2 = cfg()
+        // v0.4.1：模型失败时用已抓到的候选写一份兜底日报，别让这一天空白。
+        // 只在"日报确实空"时写 —— 要是模型写了一半再崩，已有的内容优先，不覆盖。
+        if (c2.fallbackOnFailure !== false && roundGather && roundGather.candidates.length) {
+          writeReport(renderFallbackReport({
+            day: dayKey(),
+            candidates: roundGather.candidates,
+            limit: num(c2.fallbackPicks) || 3,
+            code,
+            notes: roundGather.notes || [],
+            dropped: (roundGather.dropped || []).length,
+            calls: num(roundGather.stats?.calls),
+          }))
+          log(`模型没跑成（code=${code}），已用已抓到的候选写了兜底日报（${roundGather.candidates.length} 条候选）`)
+        } else {
+          writeReport(
+            `# ${dayKey()} · A站日报\n\n### 这一轮没写报告\n\n`
+            + `- 原因：那一轮以 code=${code} 退出，且没有写任何内容。\n`
+            + `- 已经抓到的：${roundNotes.length ? roundNotes.join('；') : '（没有记录）'}\n`
+            + `- 详情看日志：${files().log}\n`,
+          )
+        }
       }
-    } catch { /* 补不上也不能炸 */ }
+    } catch (e) { log('兜底日报也没写成：' + String(e?.message ?? e)) }
+    // v0.4.3：不管模型成功失败，每轮结束都让账本走一次（不依赖模型）
+    autoGrowthTick()
     bumpState({ running: false, lastExitCode: code })
   })
 
@@ -1214,6 +1322,146 @@ export function apply(ctx) {
   })
 
   tool({
+    name: 'acfun_recap',
+    description: '回顾最近几天的日报：一共挑了几条、哪个 UP 被挑中最多、哪个频道/关注词最常出现，逐条列出来。'
+      + '只读本地已有的日报文本 —— 不重新抓 A站，也不花钱。',
+    parameters: {
+      days: { type: 'number', description: '最近多少天（含今天），默认 7，最多 60' },
+      markdown: { type: 'boolean', description: '要不要带上渲染好的 markdown（默认带）' },
+    },
+    async execute(args) {
+      const r = buildRecap(num(args.days) || 7)
+      return safe({
+        ok: true,
+        from: r.from, to: r.to, days: r.days,
+        daysWithItems: r.daysWithItems,
+        missingDays: r.missingDays.length,
+        summary: r.summary,
+        items: r.items.map((x) => ({
+          day: x.day, ac: x.ac, title: x.title, up: x.up, channel: x.channel,
+        })),
+        markdown: args.markdown === false ? undefined : r.markdown,
+        note: '这是从本地日报文本里重新汇总出来的 —— 只统计日报里真的写了的。',
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_growth_bootstrap',
+    description: '让判断账本**脱离模型也能真正运转**：从已有日报里按"过去下判断 / 后来检验"的口径'
+      + '写几条判断并检验一次，再拿今天的 UP 去撞已有判断（攒够 2 次站住才固化）。'
+      + '模型连续挂掉时账本也能慢慢长起来。幂等 —— 重复调不会重复下同一条判断。',
+    parameters: {
+      days: { type: 'number', description: '从最近多少天日报里取材料，默认 30' },
+      dryRun: { type: 'boolean', description: 'true = 只返回将要做什么，不真写账本' },
+    },
+    async execute(args) {
+      const days = growthDaysFromReports(num(args.days) || 30)
+      const a = analyzeUpPattern(days)
+      if (args.dryRun) {
+        return safe({
+          ok: true, dryRun: true,
+          daysWithItems: days.length,
+          earlyDays: a.earlyDays, lateDays: a.lateDays,
+          candidates: a.claims.map((c) => ({ up: c.up, earlyCount: c.earlyCount, willHold: c.heldLater })),
+          why: a.why || '',
+        })
+      }
+      const r = autoGrowthTick()
+      return safe({
+        ok: true,
+        boot: r?.boot || null,
+        advance: r?.adv || null,
+        brief: growthBrief(),
+        note: '账本里的判断都是"过去下、后来验" —— 没被检验的仍是猜的，固化要攒够 2 次站住。',
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_poster',
+    description: '把今天的日报变成一张**海报 PNG**（杂志封面风：标题 / UP / 数据 / 一句话排成卡片）。'
+      + '这是插件第一次输出**图片**而不是文字。纯 SVG 排版、不下载封面图，'
+      + '用本机 Chrome 渲染成 PNG 存到插件家目录。'
+      + '⚠️ 需要 Chrome / Edge；约 3–5 秒。没有日报时如实说没有。',
+    parameters: {
+      day: { type: 'string', description: '哪一天的日报（YYYY-MM-DD），默认今天' },
+      picks: { type: 'number', description: '画几条，默认 3，最多 6' },
+      fallback: { type: 'boolean', description: '是不是兜底版日报（顶部加个标记）' },
+    },
+    async execute(args) {
+      let day = /^\d{4}-\d{2}-\d{2}$/.test(String(args.day || '')) ? String(args.day) : ''
+      if (!day) {
+        const n0 = new Date()
+        for (let i = 0; i < 30; i += 1) {
+          const k = dayKey(new Date(n0.getFullYear(), n0.getMonth(), n0.getDate() - i))
+          if (parseReportItems(readReport(k)).length) { day = k; break }
+        }
+      }
+      if (!day) return safe({ ok: false, error: '最近 30 天都没有可画的日报 —— 先跑一轮' })
+      const text = readReport(day)
+      if (!text.trim()) {
+        return safe({ ok: false, error: `${day} 没有日报 —— 先跑一轮再来做海报` })
+      }
+      const items = itemsFromReport(text, num(args.picks) || 3)
+      if (!items.length) {
+        return safe({ ok: false, error: `${day} 的日报里没有可画 ac 条目（可能是失败轮），换一天试试` })
+      }
+      const { svg, width, height, count } = renderPosterSvg({
+        day, items, fallback: Boolean(args.fallback),
+      })
+      const r = await renderSvgToPng(svg, width, height)
+      if (!r.ok) return safe({ ok: false, error: r.error, count, svgChars: svg.length })
+      // 落盘到家目录的 out/ 下
+      const out = join(files().out, `poster-${day}.png`)
+      try {
+        writeFileSync(out, Buffer.from(r.image, 'base64'))
+      } catch (e) {
+        return safe({ ok: false, error: 'PNG 生成了但写盘失败：' + String(e?.message ?? e), bytes: r.image.length })
+      }
+      log(`海报已生成：${out}（${count} 条，${width}×${height}，${r.elapsedMs}ms）`)
+      return safe({
+        ok: true,
+        day, path: out, count, width, height,
+        bytes: Math.round(r.image.length * 0.75),
+        elapsedMs: r.elapsedMs,
+        items: items.map((x) => ({ ac: x.ac, title: x.title, up: x.up })),
+        note: '这是**数据摘要海报**，不是视频截图 —— 图里是日报里的标题/UP/数据/一句话。',
+      })
+    },
+  })
+
+  tool({
+    name: 'acfun_fallback',
+    description: '不调模型，直接用刚抓到的候选写一份**兜底日报**（模型失败时的自动兜底，也可手动触发）。'
+      + '会覆盖今天的日报 —— 只在你想放弃模型版、改用数据版时用。',
+    parameters: {
+      picks: { type: 'number', description: '写几条，默认按设置里的 fallbackPicks' },
+      dryRun: { type: 'boolean', description: 'true = 只返回将要写的内容，不真写' },
+    },
+    async execute(args) {
+      const c = cfg()
+      const g = await gather(c)
+      const picks = num(args.picks) || num(c.fallbackPicks) || 3
+      const md = renderFallbackReport({
+        day: dayKey(),
+        candidates: g.candidates,
+        limit: picks,
+        manual: true,
+        notes: g.notes,
+        dropped: g.dropped.length,
+        calls: g.stats.calls,
+      })
+      if (args.dryRun) {
+        return safe({ ok: true, dryRun: true, chars: md.length, wrote: 0, markdown: md })
+      }
+      const p = writeReport(md)
+      log(`手动写了兜底日报：${picks} 条 → ${p}`)
+      return safe({ ok: true, dryRun: false, path: p, wrote: picks, chars: md.length, pickedToday: countPickedToday() })
+    },
+  })
+
+  tool({
     name: 'acfun_status',
     description: '看它今天的状态：跑没跑、挑了几条、日报在哪、下次窗口什么时候开、登录了没有。',
     parameters: {},
@@ -1378,6 +1626,57 @@ export function apply(ctx) {
 
     if (p === '/stop' && method === 'POST') {
       return json(res, 200, { ok: true, killed: killDuty('使用者点了「停掉这一轮」') })
+    }
+
+    /**
+     * 回顾（设置页「回顾」页签用）。纯本地，不发网络请求。
+     * `days` 默认 7，夹在 1..60。
+     */
+    if (p === '/recap' && method === 'GET') {
+      const r = buildRecap(num(url.searchParams.get('days')) || 7)
+      return json(res, 200, { ok: true, ...r })
+    }
+
+    /** 生成海报 PNG（设置页顶部「今日海报」用）。纯本地渲染，写进家目录 out/。 */
+    if (p === '/poster' && method === 'POST') {
+      let body = {}
+      try { body = JSON.parse((await readBody(req)) || '{}') } catch { body = {} }
+      // 不传 day ⇒ 自动选最近一份有内容的日报（今天常是空的，死盯今天会"看不到"）
+      let day = /^\d{4}-\d{2}-\d{2}$/.test(String(body.day || '')) ? String(body.day) : ''
+      if (!day) {
+        const now0 = new Date()
+        for (let i = 0; i < 30; i += 1) {
+          const k = dayKey(new Date(now0.getFullYear(), now0.getMonth(), now0.getDate() - i))
+          if (parseReportItems(readReport(k)).length) { day = k; break }
+        }
+      }
+      if (!day) return json(res, 200, { ok: false, error: '最近 30 天都没有可画日报 —— 先跑一轮' })
+      const text = readReport(day)
+      if (!text.trim()) return json(res, 200, { ok: false, error: `${day} 没有日报` })
+      const items = itemsFromReport(text, num(body.picks) || 3)
+      if (!items.length) return json(res, 200, { ok: false, error: '日报里没有可画的 ac 条目' })
+      const { svg, width, height, count } = renderPosterSvg({ day, items, fallback: Boolean(body.fallback) })
+      const r = await renderSvgToPng(svg, width, height)
+      if (!r.ok) return json(res, 200, { ok: false, error: r.error })
+      const out = join(files().out, `poster-${day}.png`)
+      try { writeFileSync(out, Buffer.from(r.image, 'base64')) }
+      catch (e) { return json(res, 200, { ok: false, error: '写盘失败：' + String(e?.message ?? e) }) }
+      log(`海报已生成：${out}（${count} 条）`)
+      return json(res, 200, { ok: true, day, path: out, count, width, height, bytes: Math.round(r.image.length * 0.75) })
+    }
+
+    /** 直接返回 PNG 字节（给 <img src> 用） */
+    if (p === '/poster.png' && method === 'GET') {
+      const day = String(url.searchParams.get('day') || '')
+      const file = /^\d{4}-\d{2}-\d{2}$/.test(day) ? join(files().out, `poster-${day}.png`) : ''
+      try {
+        const buf = readFileSync(file)
+        res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' })
+        res.end(buf)
+      } catch {
+        res.writeHead(404); res.end()
+      }
+      return
     }
 
     if (p === '/report' && method === 'GET') {
