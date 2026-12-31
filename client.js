@@ -274,6 +274,9 @@ window.__ModuleLoader__.load({
       const [recap, setRecap] = React.useState(null)
       const [recapDays, setRecapDays] = React.useState(7)
       const [posterPath, setPosterPath] = React.useState('')
+      const [pulseAc, setPulseAc] = React.useState('')
+      const [pulse, setPulse] = React.useState(null)
+      const [pulseBusy, setPulseBusy] = React.useState(false)
       const [posterDay, setPosterDay] = React.useState('')
       const [busy, setBusy] = React.useState('')
       const [msg, setMsg] = React.useState(null)
@@ -378,6 +381,19 @@ window.__ModuleLoader__.load({
         catch (e) { setGrowth({ ok: false, brief: '读不到：' + e.message }) }
       }
 
+      // 弹幕热度（v0.4.4）：填 ac 号 → 走接口算曲线
+      const loadPulse = async () => {
+        const ac = String(pulseAc || '').replace(/[^0-9]/g, '')
+        if (!ac) { setPulse({ ok: false, error: '先填一个 ac 号（视频号，比如 49129060）' }); return }
+        setPulseBusy(true)
+        setPulse(null)
+        try {
+          const r = await jpost('/pulse', { ac: Number(ac) })
+          setPulse(r)
+        } catch (e) { setPulse({ ok: false, error: '读不到：' + e.message }) }
+        finally { setPulseBusy(false) }
+      }
+
       const loadRecap = async (days = recapDays) => {
         try { setRecap(await jget('/recap?days=' + encodeURIComponent(days))) }
         catch (e) { setRecap({ ok: false, error: '读不到：' + e.message }) }
@@ -440,6 +456,7 @@ window.__ModuleLoader__.load({
         ['daily', '日常'],
         ['prefer', '偏好'],
         ['interact', '互动'],
+        ['danmaku', '弹幕'],
         ['growth', '成长'],
         ['recap', '回顾'],
         ['advanced', '高级'],
@@ -617,9 +634,19 @@ window.__ModuleLoader__.load({
               value: String(cfg.fallbackPicks ?? 3),
               onChange: (e) => patch('fallbackPicks', Math.max(1, Math.min(Number(e.target.value) || 3, 10))),
             })) : null,
+          cfg.fallbackOnFailure !== false ? h(Row, null,
+            h(Switch, {
+              on: cfg.fallbackEnrich !== false,
+              label: '兜底时读评论和弹幕热度',
+              onClick: () => patch('fallbackEnrich', cfg.fallbackEnrich === false),
+            }),
+            h('span', { 'data-af-grow': '', 'data-af-label': '' }, '兜底时读评论和弹幕热度'),
+            h('span', { 'data-af-note': '' }, '走接口，快、全量；关掉就只剩标题/数据')) : null,
           h('div', { 'data-af-note': '' },
-            '兜底版只用已经抓到的候选（互动率/新鲜度/关注词排序），不调模型、不抓新数据，'
-            + '并会明写"没有模型判断"。想手动生成一份，用 acfun_fallback 工具。'),
+            '兜底版按已经抓到的候选（互动率/新鲜度/关注词排序）写，不调模型、不花钱，'
+            + '并会明写"没有模型判断"。开着「读评论和弹幕热度」时，'
+            + '会把每条的最新评论和弹幕曲线（哪几秒最热闹、大家反复在说什么）一起补进日报。'
+            + '想手动生成一份，用 acfun_fallback 工具。'),
         ) : null,
 
         // ── 偏好 ────────────────────────────────────────────────
@@ -769,6 +796,76 @@ window.__ModuleLoader__.load({
           h('div', { 'data-af-note': '' },
             '它只存在你本机的插件家目录里（config.json），不上传任何地方。'
             + '不需要发评论就留空 —— 只读功能全都不要登录。'),
+        ) : null,
+
+        // ── 弹幕（v0.4.4） ────────────────────────────────────────
+        tab === 'danmaku' ? h('div', { 'data-af-sec': '' },
+          h('div', { 'data-af-h': '' }, '弹幕热度'),
+          h('div', { 'data-af-note': '' },
+            '填一个 ac 号，看看这条视频的弹幕：哪几秒最热闹、大家反复在说什么。'
+            + '走弹幕接口（快、全量）；接口失败才退回浏览器读页面。'),
+          h(Row, null,
+            h('input', {
+              'data-af-in': '', type: 'number', style: { width: 170 },
+              placeholder: 'ac 号，比如 49129060',
+              value: String(pulseAc || ''),
+              onChange: (e) => setPulseAc(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter') loadPulse() },
+            }),
+            h('button', { 'data-af-btn': '', 'data-primary': '', type: 'button', disabled: pulseBusy, onClick: loadPulse },
+              pulseBusy ? '正在读弹幕…' : '看弹幕热度')),
+          pulse && pulse.ok === false
+            ? h('div', { 'data-af-note': '', 'data-bad': '' }, pulse.error || pulse.why || '没读到')
+            : null,
+          pulse && pulse.ok ? h('div', { 'data-af-sec': '', style: { gap: 8 } },
+            h('div', { 'data-af-label': '', style: { fontWeight: 600 } }, pulse.title || `ac${pulse.ac}`),
+            h(Row, null,
+              h('span', { 'data-af-pill': '' }, `ac${pulse.ac}`),
+              h('span', { 'data-af-note': '' },
+                `${pulse.durationSec || '?'} 秒 · 弹幕 ${pulse.total ?? 0} 条`
+                + (pulse.coverage?.percent != null ? ` · 覆盖 ${pulse.coverage.percent}%` : '')),
+              pulse.source === 'api'
+                ? h('span', { 'data-af-pill': '', 'data-on': '' }, '弹幕接口 · 全量')
+                : h('span', { 'data-af-pill': '' }, '浏览器兜底 · 可能只加载一部分')),
+            (pulse.parts && pulse.parts.length > 1)
+              ? h('div', { 'data-af-note': '' },
+                `这条有 ${pulse.parts.length} 个分P，这里看的是第 ${pulse.part || 1} 个：${(pulse.parts.find((p) => p.index === (pulse.part || 1))?.title || '')}`)
+              : null,
+            pulse.ok === false ? h('div', { 'data-af-note': '', 'data-warn': '' }, pulse.why || '没有弹幕') : null,
+            pulse.spark ? h('pre', {
+              'data-af-pre': '', style: { fontSize: 22, lineHeight: 1.35, letterSpacing: 2, padding: '8px 12px' },
+            }, pulse.spark) : null,
+            pulse.spark ? h('div', { 'data-af-note': '' }, `每格 ${pulse.bucketSec} 秒 —— 越高的格子越热闹`) : null,
+            (pulse.notes && pulse.notes.length)
+              ? h('div', { 'data-af-note': '', 'data-warn': '' }, ...pulse.notes.map((n, i) => h('div', { key: i }, n)))
+              : null,
+            (pulse.peaks && pulse.peaks.length) ? h('div', { 'data-af-sec': '', style: { gap: 4 } },
+              h('div', { 'data-af-h': '' }, '最热闹的几段'),
+              h('table', { 'data-af-tbl': '' },
+                h('thead', null, h('tr', null,
+                  h('th', null, '时间'), h('th', null, '弹幕数'), h('th', null, '占比'))),
+                h('tbody', null, ...pulse.peaks.map((x, i) => h('tr', { key: i },
+                  h('td', null, `${x.from}–${x.to}`),
+                  h('td', null, String(x.count)),
+                  h('td', null, `${x.share}%`)))))) : null,
+            (pulse.terms && pulse.terms.length) ? h('div', { 'data-af-sec': '', style: { gap: 4 } },
+              h('div', { 'data-af-h': '' }, '大家反复在说的词'),
+              h('table', { 'data-af-tbl': '' },
+                h('thead', null, h('tr', null,
+                  h('th', null, '词'), h('th', null, '次数'), h('th', null, '第一次出现'), h('th', null, '例句'))),
+                h('tbody', null, ...pulse.terms.map((x, i) => h('tr', { key: i },
+                  h('td', null, x.term),
+                  h('td', null, String(x.count)),
+                  h('td', null, x.firstAt || '—'),
+                  h('td', null, x.example || '')))))) : null,
+            (pulse.quiet && pulse.quiet.length) ? h('div', { 'data-af-note': '' },
+              '冷场：' + pulse.quiet.map((q) => `${q.from}–${q.to}（${q.sec} 秒没弹幕）`).join('、')) : null,
+            (pulse.sample && pulse.sample.length) ? h('div', { 'data-af-sec': '', style: { gap: 4 } },
+              h('div', { 'data-af-h': '' }, `弹幕原文（前 ${pulse.sample.length} 条）`),
+              h('pre', { 'data-af-pre': '' }, pulse.sample.map((x) => `${x.time || '??:??'}  ${x.text}`).join('\n'))) : null,
+            h('div', { 'data-af-note': '' },
+              '弹幕是观众说的话，不是视频内容。冷场 ≠ 视频无聊 —— 没人发弹幕也可能只是看得入神。'),
+          ) : null,
         ) : null,
 
         // ── 成长 ──────────────────────────────────────────────────
