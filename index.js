@@ -28,7 +28,7 @@ import { createRequire } from 'node:module'
 
 import {
   createClient, rank, rankMany, search, videoInfo, comments, userInfo, enrich,
-  postComment, verifyComment,
+  postComment, verifyComment, danmakuList,
   CHANNELS, RANK_PERIODS, SEARCH_SORTS,
 } from './lib/acfun.mjs'
 import { pick, outline, DEFAULT_KEYWORDS } from './lib/pick.mjs'
@@ -337,6 +337,108 @@ function pickedAcsToday() {
 function roundSentCount() {
   const since = dutyStartedAt > 0 ? dutyStartedAt : Date.now() - 10 * 60_000
   return commentsToday().filter((x) => num(x.at) >= since).length
+}
+
+/* ─────────────────────────── 弹幕热度（v0.4.4：API 优先） ─────────────────────────── */
+
+/**
+ * 取一条视频的弹幕热度曲线。
+ *
+ * v0.4.4 起**优先走弹幕接口**（`new-danmaku/list`，见 lib/acfun.mjs 的 danmakuList）：
+ *   · 500 毫秒左右，拿到的是 **全量**（覆盖 100%）
+ *   · 浏览器从页面上读要 12 秒，而且只加载一部分（实测 27%–73%）
+ * 接口失败（风控/改版）才退回浏览器那条老路 —— 两条都失败才报错。
+ *
+ * @returns {{ok:boolean, source?:'api'|'browser', title?:string, durationSec?:number,
+ *   pulse?:object, part?:number, parts?:Array, error?:string, elapsedMs?:number}}
+ */
+async function buildPulse(ac, opts = {}) {
+  const t0 = Date.now()
+  const acNum = num(ac)
+  if (!acNum) return { ok: false, error: '需要 ac 号' }
+  const bucketSec = num(opts.bucketSec) || 30
+  const topPeaks = num(opts.topPeaks) || 4
+  const minGapSec = num(opts.minGapSec) || 90
+  const terms = num(opts.terms) || 8
+  const includeCurve = Boolean(opts.includeCurve)
+  const part = num(opts.part) || 1
+
+  let dm = null
+  let apiError = ''
+  try {
+    dm = await danmakuList(acfun(), acNum, { part })
+  } catch (e) {
+    apiError = String(e?.message ?? e)
+    log(`弹幕接口没取到 ac${acNum}（${apiError}）→ 退回浏览器读页面`)
+  }
+
+  if (dm) {
+    const pulse = summarizePulse(dm.list, {
+      durationSec: dm.durationSec,
+      bucketSec, topPeaks, minGapSec, terms, includeCurve,
+      knownTotal: dm.total,
+    })
+    if (!pulse.ok) pulse.why = '接口返回的弹幕是 0 条 —— 可能关了弹幕，或者太新还没人发'
+    return {
+      ok: true, source: 'api', ac: acNum, title: dm.title,
+      part: dm.part, parts: dm.parts,
+      durationSec: dm.durationSec, elapsedMs: Date.now() - t0,
+      pulse,
+      list: dm.list,
+    }
+  }
+
+  // ── 浏览器兜底（老路）──
+  let knownTotal = 0
+  let apiDuration = 0
+  try {
+    const d = await videoInfo(acfun(), acNum)
+    knownTotal = num(d.danmaku)
+    apiDuration = num(d.durationSec)
+  } catch { /* 拿不到就少这两项 */ }
+  const r = await inspectVideoPage(acNum, { wantScreenshot: false, log: (m) => log(m) })
+  if (!r.ok) return { ok: false, error: apiError ? `${apiError}；浏览器兜底也失败：${r.error}` : r.error, title: r.title || '' }
+  const pulse = summarizePulse(r.danmaku, {
+    durationSec: r.durationSec || apiDuration || 0,
+    bucketSec, topPeaks, minGapSec, terms, includeCurve,
+    knownTotal,
+  })
+  return {
+    ok: true, source: 'browser', ac: acNum, title: r.title,
+    durationSec: r.durationSec || apiDuration || 0,
+    elapsedMs: Date.now() - t0,
+    pulse,
+    list: r.danmaku,
+  }
+}
+
+/**
+ * 给兜底日报的条目补上「评论 + 弹幕热度」（v0.4.4）。
+ *
+ * 全走只读接口（评论 API + 弹幕 API）—— 快、全量、不花钱、不开浏览器。
+ * 每一条都独立 try：一条没读到不影响别的条目，更不影响日报本身。
+ *
+ * @param {Array} candidates 已排好序的候选（取前几个）
+ * @returns {Promise<object>} 按 ac 索引的 extras
+ */
+async function enrichFallback(candidates) {
+  const extras = {}
+  for (const v of candidates) {
+    const ex = {}
+    try {
+      const cm = await comments(acfun(), { ac: v.ac, pageSize: 50, sortType: 1 })
+      ex.comments = cm.list.slice(0, 3).map((c) => ({ user: c.user, text: c.text, like: c.like }))
+      ex.commentTotal = cm.total
+    } catch (e) { ex.commentsError = String(e?.message ?? e) }
+    try {
+      const dm = await danmakuList(acfun(), v.ac)
+      ex.pulse = summarizePulse(dm.list, { durationSec: dm.durationSec, knownTotal: dm.total, terms: 5 })
+      if (!ex.pulse.ok) ex.pulse.why = '接口返回的弹幕是 0 条 —— 可能关了弹幕，或者太新还没人发'
+      ex.danmakuTotal = dm.total
+    } catch (e) { ex.pulseError = String(e?.message ?? e) }
+    extras[String(v.ac)] = ex
+  }
+  return extras
 }
 
 /* ─────────────────────────── 给模型看的这一轮提示词 ─────────────────────────── */
@@ -687,7 +789,7 @@ async function runRound(why = 'window') {
   if (why === 'manual') bumpState({ lastManualAt: Date.now() })
   bumpState({ lastRunAt: Date.now(), lastRunWhy: why, running: true })
 
-  child.on('exit', (code) => {
+  child.on('exit', async (code) => {
     releaseRunLock()
     if (dutyWatchdog) { clearTimeout(dutyWatchdog); dutyWatchdog = null }
     if (dutyChild === child) dutyChild = null
@@ -698,16 +800,29 @@ async function runRound(why = 'window') {
         // v0.4.1：模型失败时用已抓到的候选写一份兜底日报，别让这一天空白。
         // 只在"日报确实空"时写 —— 要是模型写了一半再崩，已有的内容优先，不覆盖。
         if (c2.fallbackOnFailure !== false && roundGather && roundGather.candidates.length) {
-          writeReport(renderFallbackReport({
-            day: dayKey(),
-            candidates: roundGather.candidates,
-            limit: num(c2.fallbackPicks) || 3,
-            code,
-            notes: roundGather.notes || [],
-            dropped: (roundGather.dropped || []).length,
-            calls: num(roundGather.stats?.calls),
-          }))
-          log(`模型没跑成（code=${code}），已用已抓到的候选写了兜底日报（${roundGather.candidates.length} 条候选）`)
+          const picks = roundGather.candidates.slice(0, Math.max(1, Math.min(num(c2.fallbackPicks) || 3, 10)))
+          // v0.4.4：兜底时补上「评论 + 弹幕热度」—— 走接口，快、全量
+          let extras = {}
+          if (c2.fallbackEnrich !== false) {
+            try { extras = await enrichFallback(picks) } catch (e) { log('兜底补弹幕/评论失败（照写）：' + String(e?.message ?? e)) }
+          }
+          // 补数据要等几秒——期间可能已有新一轮写了日报，那就别覆盖它
+          if (readReport(dayKey()).trim()) {
+            log('补弹幕期间日报已被写入，跳过兜底写入')
+          } else {
+            writeReport(renderFallbackReport({
+              day: dayKey(),
+              candidates: roundGather.candidates,
+              limit: num(c2.fallbackPicks) || 3,
+              code,
+              notes: roundGather.notes || [],
+              dropped: (roundGather.dropped || []).length,
+              calls: num(roundGather.stats?.calls),
+              extras,
+            }))
+            log(`模型没跑成（code=${code}），已用已抓到的候选写了兜底日报（${roundGather.candidates.length} 条候选）`
+              + (Object.keys(extras).length ? '，含评论/弹幕热度' : ''))
+          }
         } else {
           writeReport(
             `# ${dayKey()} · A站日报\n\n### 这一轮没写报告\n\n`
@@ -1023,11 +1138,11 @@ export function apply(ctx) {
 
   tool({
     name: 'acfun_pulse',
-    description: '用浏览器打开 A站 视频页，把**弹幕的时间戳**算成一条热度曲线：'
-      + '哪几秒/哪几分钟最热闹（带占比）、哪几段冷场、观众反复在说哪几个词（带第一次出现的时间）。'
+    description: '把**弹幕的时间戳**算成一条热度曲线：哪几秒/哪几分钟最热闹（带占比）、'
+      + '哪几段冷场、观众反复在说哪几个词（带第一次出现的时间）。'
       + '比一串散弹幕更能说明"这条到底戳没戳到人" —— 判断值不值得看时优先用它。'
-      + '⚠️ 每次要起一个 headless 浏览器、约 10–15 秒，别对每条候选都调。'
-      + '⚠️ 曲线只统计页面上已加载的弹幕，不是全站弹幕密度；冷场 ≠ 视频无聊。',
+      + 'v0.4.4 起走弹幕接口（快、全量）；接口失败才退回浏览器读页面。'
+      + '⚠️ 冷场 ≠ 视频无聊；弹幕是观众说的话，不是视频内容。',
     parameters: {
       ac: { type: 'number', description: 'ac 号' },
       bucketSec: { type: 'number', description: '每格多少秒，默认 30' },
@@ -1035,43 +1150,22 @@ export function apply(ctx) {
       minGapSec: { type: 'number', description: '连续多少秒没弹幕算冷场，默认 90' },
       terms: { type: 'number', description: '给几个高频词，默认 8' },
       includeCurve: { type: 'boolean', description: '是否返回逐格原始计数（默认不返回，省地方）' },
+      part: { type: 'number', description: '第几个分P（默认 1）' },
     },
     async execute(args) {
       const ac = num(args.ac)
       if (!ac) throw new Error('需要 ac 号')
-      // 先问详情接口要两个数：总弹幕数（算覆盖率）和时长（曲线分桶的基准）
-      // 两个都可能失败 —— 失败了也要能出曲线，只是会说清"这两个数没拿到"
-      let knownTotal = 0
-      let apiDuration = 0
-      try {
-        const d = await videoInfo(acfun(), ac)
-        knownTotal = num(d.danmaku)
-        apiDuration = num(d.durationSec)
-      } catch (e) {
-        log(`acfun_pulse 取详情失败（不影响读弹幕）：${String(e?.message ?? e)}`)
-      }
-
-      const r = await inspectVideoPage(ac, {
-        wantScreenshot: false,
-        log: (m) => log(m),
-      })
+      const r = await buildPulse(ac, args)
       if (!r.ok) return safe({ ok: false, ac, error: r.error, title: r.title || '' })
-      const pulse = summarizePulse(r.danmaku, {
-        // 播放器报的时长最准；报不出来才退回详情接口的
-        durationSec: r.durationSec || apiDuration || 0,
-        bucketSec: num(args.bucketSec) || 30,
-        topPeaks: num(args.topPeaks) || 4,
-        minGapSec: num(args.minGapSec) || 90,
-        terms: num(args.terms) || 8,
-        includeCurve: Boolean(args.includeCurve),
-        knownTotal,
-      })
+      const pulse = r.pulse
       return safe({
         ok: pulse.ok,
         ac,
         title: r.title,
+        source: r.source,
         elapsedMs: r.elapsedMs,
-        subtitle: r.subtitle ? '（有字幕，可以用 acfun_danmaku 读）' : '',
+        part: r.part,
+        parts: r.parts,
         ...pulse,
         hint: pulse.ok
           ? '拿这条曲线去跟日报里"为什么值得"对照：峰值在哪儿、观众在聊什么。'
@@ -1086,19 +1180,40 @@ export function apply(ctx) {
 
   tool({
     name: 'acfun_danmaku',
-    description: '用浏览器打开 A站 视频页，读**弹幕**（带时间戳）和字幕。'
-      + 'A站 的弹幕没有可用的公开接口（实测一直报参数错），只能从页面上读。'
-      + '弹幕比简介更能说明视频里到底发生了什么 —— 判断值不值得看时优先用它。'
-      + '⚠️ 每次要起一个 headless 浏览器、约 10–15 秒，别对每条候选都调。',
+    description: '读一个 A站 视频的**弹幕原文**（带时间戳）。'
+      + 'v0.4.4 起走弹幕接口（快、全量）；接口失败才退回浏览器读页面（那时才有字幕/正在飘的弹幕）。'
+      + '弹幕是观众说的话，不是视频内容 —— 引用时要说清来源。',
     parameters: {
       ac: { type: 'number', description: 'ac 号' },
       limit: { type: 'number', description: '最多返回几条弹幕，默认 40' },
-      keepMerged: { type: 'boolean', description: '是否保留被 A站 合并的重复弹幕（默认不保留）' },
+      keepMerged: { type: 'boolean', description: '是否保留被 A站 合并的重复弹幕（仅浏览器兜底时有效）' },
+      part: { type: 'number', description: '第几个分P（默认 1）' },
     },
     async execute(args) {
       const ac = num(args.ac)
       if (!ac) throw new Error('需要 ac 号')
       const limit = Math.max(1, Math.min(num(args.limit) || 40, 200))
+      let dm = null
+      try {
+        dm = await danmakuList(acfun(), ac, { part: num(args.part) || 1 })
+      } catch (e) {
+        log(`弹幕接口没取到 ac${ac}（${String(e?.message ?? e)}）→ 退回浏览器读页面`)
+      }
+      if (dm) {
+        return safe({
+          ok: true,
+          ac,
+          title: dm.title,
+          source: 'api',
+          count: dm.list.length,
+          total: dm.total,
+          part: dm.part,
+          parts: dm.parts,
+          elapsedMs: 0,
+          list: dm.list.slice(0, limit),
+          note: dm.list.length ? '' : '接口说这条没有弹幕（可能关了弹幕、或太新还没人发）',
+        })
+      }
       const r = await inspectVideoPage(ac, {
         keepMerged: Boolean(args.keepMerged),
         wantScreenshot: false,
@@ -1109,6 +1224,7 @@ export function apply(ctx) {
         ok: true,
         ac,
         title: r.title,
+        source: 'browser',
         count: r.danmaku.length,
         elapsedMs: r.elapsedMs,
         subtitle: r.subtitle || '',
@@ -1434,15 +1550,22 @@ export function apply(ctx) {
   tool({
     name: 'acfun_fallback',
     description: '不调模型，直接用刚抓到的候选写一份**兜底日报**（模型失败时的自动兜底，也可手动触发）。'
+      + 'v0.4.4 起会给前几条补上「评论 + 弹幕热度」（走接口，快、全量）。'
       + '会覆盖今天的日报 —— 只在你想放弃模型版、改用数据版时用。',
     parameters: {
       picks: { type: 'number', description: '写几条，默认按设置里的 fallbackPicks' },
       dryRun: { type: 'boolean', description: 'true = 只返回将要写的内容，不真写' },
+      noEnrich: { type: 'boolean', description: 'true = 不补评论/弹幕热度（快，但就是纯数据版）' },
     },
     async execute(args) {
       const c = cfg()
       const g = await gather(c)
       const picks = num(args.picks) || num(c.fallbackPicks) || 3
+      let extras = {}
+      if (c.fallbackEnrich !== false && !args.noEnrich) {
+        const chosen = g.candidates.slice(0, Math.max(1, Math.min(picks, 10)))
+        try { extras = await enrichFallback(chosen) } catch (e) { log('手动兜底补弹幕/评论失败（照写）：' + String(e?.message ?? e)) }
+      }
       const md = renderFallbackReport({
         day: dayKey(),
         candidates: g.candidates,
@@ -1451,6 +1574,7 @@ export function apply(ctx) {
         notes: g.notes,
         dropped: g.dropped.length,
         calls: g.stats.calls,
+        extras,
       })
       if (args.dryRun) {
         return safe({ ok: true, dryRun: true, chars: md.length, wrote: 0, markdown: md })
@@ -1635,6 +1759,38 @@ export function apply(ctx) {
     if (p === '/recap' && method === 'GET') {
       const r = buildRecap(num(url.searchParams.get('days')) || 7)
       return json(res, 200, { ok: true, ...r })
+    }
+
+    /**
+     * 弹幕热度（设置页「弹幕」页签用，v0.4.4）。
+     * POST { ac, bucketSec?, topPeaks?, minGapSec?, terms? }
+     * → 走弹幕接口（快、全量），接口失败才退回浏览器。
+     * 还回一小段弹幕原文（sample，最多 40 条）给页面显示。
+     */
+    if (p === '/pulse' && method === 'POST') {
+      let body = {}
+      try { body = JSON.parse((await readBody(req)) || '{}') } catch { return json(res, 400, { ok: false, error: '请求体不是 JSON' }) }
+      const ac = num(body.ac)
+      if (!ac) return json(res, 400, { ok: false, error: '需要一个 ac 号' })
+      try {
+        const r = await buildPulse(ac, body)
+        if (!r.ok) return json(res, 200, { ok: false, ac, error: r.error })
+        return json(res, 200, {
+          ok: true,
+          ac,
+          title: r.title,
+          source: r.source,
+          elapsedMs: r.elapsedMs,
+          durationSec: r.durationSec,
+          part: r.part,
+          parts: r.parts,
+          ...r.pulse,
+          sample: (r.list || []).slice(0, 40).map((x) => ({ time: x.time, text: x.text })),
+        })
+      } catch (e) {
+        log('弹幕热度路由出错：' + String(e?.message ?? e))
+        return json(res, 200, { ok: false, ac, error: String(e?.message ?? e) })
+      }
     }
 
     /** 生成海报 PNG（设置页顶部「今日海报」用）。纯本地渲染，写进家目录 out/。 */
